@@ -3,17 +3,7 @@
 namespace
 {
 using looper::PedalAction;
-constexpr std::array<const char*, 3> actionNames { "Previous track", "Next track", "Record" };
-constexpr std::array<const char*, 3> keys { "previousTrack", "nextTrack", "record" };
-
-juce::PropertiesFile::Options midiPreferences()
-{
-    juce::PropertiesFile::Options options;
-    options.applicationName = "Looper";
-    options.folderName = "Looper";
-    options.filenameSuffix = ".settings";
-    return options;
-}
+constexpr std::array<const char*, looper::pedalActionCount> actionNames { "Previous track", "Next track", "Record", "Undo" };
 
 juce::String describe(std::uint32_t trigger)
 {
@@ -28,7 +18,7 @@ juce::String describe(std::uint32_t trigger)
 }
 }
 
-MidiSetup::MidiSetup() : preferences(midiPreferences()), selectedDevice(preferences.getValue("midiDevice"))
+MidiSetup::MidiSetup()
 {
     deviceLabel.setText("MIDI input", juce::dontSendNotification);
     for (auto* control : std::array<juce::Component*, 4> { &deviceLabel, &deviceBox, &refreshButton, &status })
@@ -42,7 +32,6 @@ MidiSetup::MidiSetup() : preferences(midiPreferences()), selectedDevice(preferen
     for (std::size_t index = 0; index < actions.size(); ++index)
     {
         const auto action = static_cast<PedalAction>(index);
-        mapping.assign(action, static_cast<std::uint32_t>(preferences.getIntValue(keys[index])));
         actions[index].setText(actionNames[index], juce::dontSendNotification);
         learnButtons[index].onClick = [this, action]
         {
@@ -59,11 +48,75 @@ MidiSetup::MidiSetup() : preferences(midiPreferences()), selectedDevice(preferen
     refreshDevices();
 }
 
+void MidiSetup::setConfig(const Config& config)
+{
+    {
+        const juce::ScopedLock lock(routingLock);
+        selectedDevice = config.device;
+        mapping = config.mapping;
+    }
+    refreshDevices();
+}
+
 MidiSetup::~MidiSetup()
 {
-    if (input != nullptr)
+    for (auto& input : inputs)
         input->stop();
-    input.reset();
+    inputs.clear();
+}
+
+void MidiSetup::setTrackInputs(const std::array<TrackInput, looper::maxTracks>& routes)
+{
+    {
+        const juce::ScopedLock lock(routingLock);
+        for (std::size_t index = 0; index < routes.size(); ++index)
+        {
+            if (trackInputs[index].device != routes[index].device || trackInputs[index].channel != routes[index].channel)
+                trackQueues[index].generation.fetch_add(1);
+            trackInputs[index] = routes[index];
+        }
+    }
+    devices = juce::MidiInput::getAvailableDevices();
+    reconcileInputs();
+}
+
+bool MidiSetup::isInputOpen(const juce::String& identifier) const
+{
+    return std::any_of(inputs.begin(), inputs.end(), [&identifier](const auto& input)
+    {
+        return input->getIdentifier() == identifier;
+    });
+}
+
+void MidiSetup::reconcileInputs()
+{
+    juce::StringArray wanted;
+    wanted.addIfNotAlreadyThere(selectedDevice);
+    for (const auto& route : trackInputs)
+        wanted.addIfNotAlreadyThere(route.device);
+    wanted.removeEmptyStrings();
+
+    const auto needed = [&wanted, this](const juce::String& identifier)
+    {
+        return wanted.contains(identifier) && std::any_of(devices.begin(), devices.end(), [&identifier](const auto& info)
+        {
+            return info.identifier == identifier;
+        });
+    };
+    inputs.erase(std::remove_if(inputs.begin(), inputs.end(), [&needed](const auto& input)
+    {
+        if (needed(input->getIdentifier()))
+            return false;
+        input->stop();
+        return true;
+    }), inputs.end());
+    for (const auto& id : wanted)
+        if (needed(id) && !isInputOpen(id))
+            if (auto input = juce::MidiInput::openDevice(id, this))
+            {
+                input->start();
+                inputs.push_back(std::move(input));
+            }
 }
 
 void MidiSetup::resized()
@@ -79,13 +132,13 @@ void MidiSetup::resized()
     refreshButton.setBounds(bounds(0.81f, 0.05f, 0.19f, 0.12f));
     for (std::size_t index = 0; index < actions.size(); ++index)
     {
-        const auto y = 0.26f + 0.17f * static_cast<float>(index);
-        actions[index].setBounds(bounds(0, y, 0.22f, 0.13f));
-        bindings[index].setBounds(bounds(0.23f, y, 0.32f, 0.13f));
-        learnButtons[index].setBounds(bounds(0.57f, y, 0.22f, 0.13f));
-        clearButtons[index].setBounds(bounds(0.81f, y, 0.19f, 0.13f));
+        const auto y = 0.23f + 0.145f * static_cast<float>(index);
+        actions[index].setBounds(bounds(0, y, 0.22f, 0.115f));
+        bindings[index].setBounds(bounds(0.23f, y, 0.32f, 0.115f));
+        learnButtons[index].setBounds(bounds(0.57f, y, 0.22f, 0.115f));
+        clearButtons[index].setBounds(bounds(0.81f, y, 0.19f, 0.115f));
     }
-    status.setBounds(bounds(0, 0.80f, 1.0f, 0.12f));
+    status.setBounds(bounds(0, 0.83f, 1.0f, 0.12f));
 }
 
 void MidiSetup::visibilityChanged()
@@ -124,38 +177,31 @@ void MidiSetup::refreshDevices()
 void MidiSetup::selectDevice(const juce::String& identifier)
 {
     learning = PedalAction::none;
-    if (input != nullptr)
-        input->stop();
-    input.reset();
-    queue.reset();
-    selectedDevice = identifier;
-    preferences.setValue("midiDevice", selectedDevice);
-    const auto available = std::any_of(devices.begin(), devices.end(), [this](const auto& device)
     {
-        return device.identifier == selectedDevice;
-    });
-    if (available)
-        input = juce::MidiInput::openDevice(selectedDevice, this);
-    if (input != nullptr)
-        input->start();
+        const juce::ScopedLock lock(routingLock);
+        selectedDevice = identifier;
+        (void) queue.read(queue.getNumReady());
+    }
+    reconcileInputs();
     updateMappings();
 }
 
 void MidiSetup::updateMappings()
 {
+    const auto connected = isInputOpen(selectedDevice);
     for (std::size_t index = 0; index < actions.size(); ++index)
     {
         const auto action = static_cast<PedalAction>(index);
         const auto trigger = mapping.get(action);
         bindings[index].setText(describe(trigger), juce::dontSendNotification);
         learnButtons[index].setButtonText(learning == action ? "Cancel learn" : "Learn");
-        learnButtons[index].setEnabled(input != nullptr);
+        learnButtons[index].setEnabled(connected);
         clearButtons[index].setEnabled(trigger != 0);
     }
     juce::String message;
     if (learning != PedalAction::none)
         message = "Press the pedal switch for " + juce::String(actionNames[static_cast<std::size_t>(learning)]) + ".";
-    else if (input != nullptr)
+    else if (connected)
         message = "Tap Learn, then press a pedal switch.";
     else if (selectedDevice.isNotEmpty())
         message = "Could not open the selected MIDI input. Check the connection and refresh.";
@@ -166,21 +212,67 @@ void MidiSetup::updateMappings()
 
 void MidiSetup::assign(PedalAction action, std::uint32_t trigger)
 {
-    mapping.assign(action, trigger);
-    for (std::size_t index = 0; index < keys.size(); ++index)
-        preferences.setValue(keys[index], static_cast<int>(mapping.get(static_cast<PedalAction>(index))));
+    {
+        const juce::ScopedLock lock(routingLock);
+        mapping.assign(action, trigger);
+    }
     updateMappings();
 }
 
-void MidiSetup::handleIncomingMidiMessage(juce::MidiInput*, const juce::MidiMessage& message)
+void MidiSetup::handleIncomingMidiMessage(juce::MidiInput* source, const juce::MidiMessage& message)
 {
-    const auto trigger = looper::pedalTrigger(message.getRawData(), message.getRawDataSize());
-    if (trigger != 0)
+    const juce::ScopedLock lock(routingLock);
+    const auto& identifier = source->getIdentifier();
+    const auto* bytes = message.getRawData();
+    const auto size = message.getRawDataSize();
+    if (identifier == selectedDevice)
     {
-        const auto write = queue.write(1);
-        if (write.blockSize1 != 0)
-            pending[static_cast<std::size_t>(write.startIndex1)] = trigger;
+        if (const auto trigger = looper::pedalTrigger(bytes, size); trigger != 0)
+        {
+            const auto write = queue.write(1);
+            if (write.blockSize1 != 0)
+                pending[static_cast<std::size_t>(write.startIndex1)] = trigger;
+        }
+        if (mapping.reserves(bytes, size))
+            return;
     }
+
+    const auto channel = message.getChannel();
+    if (channel == 0 || size < 2 || size > 3)
+        return;
+    for (std::size_t index = 0; index < trackInputs.size(); ++index)
+    {
+        const auto& route = trackInputs[index];
+        if (route.device != identifier || (route.channel != 0 && route.channel != channel))
+            continue;
+        auto& target = trackQueues[index];
+        const auto write = target.queue.write(1);
+        if (write.blockSize1 == 0)
+            continue;
+        auto& event = target.pending[static_cast<std::size_t>(write.startIndex1)];
+        std::copy_n(bytes, size, event.bytes.begin());
+        event.size = size;
+        event.generation = target.generation.load();
+    }
+}
+
+void MidiSetup::collectTrackMidi(int track, juce::MidiBuffer& buffer)
+{
+    buffer.clear();
+    auto& source = trackQueues[static_cast<std::size_t>(track)];
+    const auto generation = source.generation.load();
+    const auto read = source.queue.read(source.queue.getNumReady());
+    const auto collect = [&source, &buffer, generation](int start, int count)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& event = source.pending[static_cast<std::size_t>(start + i)];
+            if (event.generation == generation)
+                buffer.addEvent(event.bytes.data(), event.size, 0);
+        }
+    };
+    collect(read.startIndex1, read.blockSize1);
+    collect(read.startIndex2, read.blockSize2);
 }
 
 PedalAction MidiSetup::poll(bool live)

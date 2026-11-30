@@ -3,7 +3,7 @@
 juce::Array<juce::PluginDescription> EffectSlot::scan()
 {
     juce::VST3PluginFormat format;
-    const juce::FileSearchPath paths("C:/Program Files/Common Files/VST3");
+    const auto paths = format.getDefaultLocationsToSearch();
     juce::Array<juce::PluginDescription> effects;
     for (const auto& path : format.searchPathsForPlugins(paths, true, false))
     {
@@ -47,7 +47,6 @@ void EffectSlot::prepare(double sampleRate, int blockSize)
         return;
 
     scratch.setSize(2, blockSize);
-    midi.ensureSize(2048);
     plugin->setRateAndBufferSizeDetails(sampleRate, blockSize);
     plugin->prepareToPlay(sampleRate, blockSize);
     prepared = true;
@@ -62,17 +61,23 @@ void EffectSlot::release()
     }
 }
 
-bool EffectSlot::process(const float*& left, const float*& right, int frames)
+bool EffectSlot::process(const float*& left, const float*& right, int frames, juce::MidiBuffer& midi)
 {
     if (plugin == nullptr)
         return true;
     if (!prepared || frames > scratch.getNumSamples() || plugin->isSuspended())
         return false;
 
-    scratch.copyFrom(0, 0, left, frames);
-    scratch.copyFrom(1, 0, right != nullptr ? right : left, frames);
+    if (left != nullptr)
+    {
+        scratch.copyFrom(0, 0, left, frames);
+        scratch.copyFrom(1, 0, right != nullptr ? right : left, frames);
+    }
+    else
+    {
+        scratch.clear(0, frames);
+    }
     juce::AudioBuffer<float> block(scratch.getArrayOfWritePointers(), 2, frames);
-    midi.clear();
     plugin->processBlock(block, midi);
     left = block.getReadPointer(0);
     right = block.getReadPointer(1);

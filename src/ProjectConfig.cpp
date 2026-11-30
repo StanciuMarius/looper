@@ -1,0 +1,262 @@
+#include "ProjectConfig.h"
+
+#include <cmath>
+
+namespace looper
+{
+namespace
+{
+constexpr int schemaVersion = 1;
+constexpr std::array<const char*, pedalActionCount> midiActions { "previousTrack", "nextTrack", "record", "undo" };
+
+juce::var object(std::initializer_list<std::pair<const char*, juce::var>> fields)
+{
+    auto result = std::make_unique<juce::DynamicObject>();
+    for (const auto& field : fields)
+        result->setProperty(field.first, field.second);
+    return juce::var(result.release());
+}
+
+bool integer(const juce::var& value, int min, int max, int& out)
+{
+    if (!value.isInt() && !value.isInt64())
+        return false;
+    const auto number = static_cast<juce::int64>(value);
+    if (number < min || number > max)
+        return false;
+    out = static_cast<int>(number);
+    return true;
+}
+
+bool number(const juce::var& value, double min, double max, double& out)
+{
+    if (!value.isDouble() && !value.isInt() && !value.isInt64())
+        return false;
+    const auto n = static_cast<double>(value);
+    if (!std::isfinite(n) || n < min || n > max)
+        return false;
+    out = n;
+    return true;
+}
+
+bool boolean(const juce::var& value, bool& out)
+{
+    if (!value.isBool())
+        return false;
+    out = static_cast<bool>(value);
+    return true;
+}
+
+bool text(const juce::var& value, juce::String& out)
+{
+    if (!value.isString())
+        return false;
+    out = value.toString();
+    return true;
+}
+
+bool channels(const juce::var& value, juce::BigInteger& out)
+{
+    if (!value.isString())
+        return false;
+    const auto bits = value.toString();
+    if (bits.isEmpty() || bits.length() > 512 || !bits.containsOnly("01"))
+        return false;
+    out.parseString(bits, 2);
+    return true;
+}
+
+juce::var effectToJson(const ProjectEffect& effect)
+{
+    auto fields = std::make_unique<juce::DynamicObject>();
+    const auto description = effect.plugin.createXml();
+    for (int index = 0; index < description->getNumAttributes(); ++index)
+        fields->setProperty(description->getAttributeName(index), description->getAttributeValue(index));
+    return object({ { "plugin", juce::var(fields.release()) },
+                    { "stateBase64", juce::Base64::toBase64(effect.state.getData(), effect.state.getSize()) } });
+}
+
+bool readEffect(const juce::var& entry, ProjectEffect& effect)
+{
+    const auto fields = entry.getProperty("plugin", {});
+    const auto* description = fields.getDynamicObject();
+    const auto state = entry.getProperty("stateBase64", {});
+    if (description == nullptr || !state.isString())
+        return false;
+    juce::XmlElement xml("PLUGIN");
+    for (const auto& property : description->getProperties())
+    {
+        if (!property.value.isString())
+            return false;
+        xml.setAttribute(property.name, property.value.toString());
+    }
+    if (!effect.plugin.loadFromXml(xml) || effect.plugin.pluginFormatName != "VST3"
+        || effect.plugin.fileOrIdentifier.isEmpty() || effect.plugin.isInstrument)
+        return false;
+
+    juce::MemoryOutputStream stream;
+    if (!juce::Base64::convertFromBase64(stream, state.toString()))
+        return false;
+    effect.state = stream.getMemoryBlock();
+    return true;
+}
+}
+
+juce::String ProjectAudio::open(juce::AudioDeviceManager& manager) const
+{
+    juce::XmlElement xml("DEVICESETUP");
+    xml.setAttribute("deviceType", type);
+    xml.setAttribute("audioInputDeviceName", setup.inputDeviceName);
+    xml.setAttribute("audioOutputDeviceName", setup.outputDeviceName);
+    xml.setAttribute("audioDeviceRate", setup.sampleRate);
+    xml.setAttribute("audioDeviceBufferSize", setup.bufferSize);
+    if (!setup.useDefaultInputChannels)
+        xml.setAttribute("audioDeviceInChans", setup.inputChannels.toString(2));
+    if (!setup.useDefaultOutputChannels)
+        xml.setAttribute("audioDeviceOutChans", setup.outputChannels.toString(2));
+    manager.closeAudioDevice();
+    return manager.initialise(2, 2, &xml, false);
+}
+
+juce::Result ProjectConfig::save(const juce::File& file) const
+{
+    juce::Array<juce::var> trackList;
+    for (const auto& track : tracks)
+    {
+        juce::Array<juce::var> effects;
+        if (track.effect)
+            effects.add(effectToJson(*track.effect));
+        trackList.add(object({ { "input", track.input },
+                              { "mute", track.muted }, { "effects", effects },
+                              { "name", track.name }, { "volume", track.volume },
+                              { "midiInput", object({ { "device", track.midiInput.device },
+                                                      { "channel", track.midiInput.channel } }) } }));
+    }
+    auto midiMappings = std::make_unique<juce::DynamicObject>();
+    for (std::size_t index = 0; index < midiActions.size(); ++index)
+        midiMappings->setProperty(midiActions[index], static_cast<int>(midi.mapping.get(static_cast<PedalAction>(index))));
+
+    const auto meter = meters[static_cast<std::size_t>(grid.meter)];
+    const auto& device = audio.setup;
+    const auto document = object({
+        { "version", schemaVersion },
+        { "grid", object({ { "bpm", grid.bpm }, { "bars", grid.bars },
+                           { "beatsPerBar", meter.beats }, { "beatUnit", meter.denominator },
+                           { "undoDepth", grid.undoDepth } }) },
+        { "selectedTrack", selectedTrack + 1 }, { "tracks", trackList },
+        { "audio", object({ { "type", audio.type }, { "inputDevice", device.inputDeviceName },
+                            { "outputDevice", device.outputDeviceName }, { "sampleRate", device.sampleRate },
+                            { "bufferSize", device.bufferSize }, { "defaultInputs", device.useDefaultInputChannels },
+                            { "defaultOutputs", device.useDefaultOutputChannels },
+                            { "inputChannels", device.inputChannels.toString(2) },
+                            { "outputChannels", device.outputChannels.toString(2) } }) },
+        { "midi", object({ { "device", midi.device }, { "mappings", juce::var(midiMappings.release()) } }) },
+        { "metronome", object({ { "preCountBars", preCountBars }, { "sound", static_cast<int>(clickSound) },
+                                { "level", static_cast<double>(clickLevel) }, { "playback", playbackClick } }) }
+    });
+    juce::TemporaryFile temporary(file);
+    if (!temporary.getFile().replaceWithText(juce::JSON::toString(document) + "\n")
+        || !temporary.overwriteTargetFileWithTemporary())
+        return juce::Result::fail("Could not write " + file.getFileName() + ".");
+    return juce::Result::ok();
+}
+
+juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
+{
+    if (!file.existsAsFile())
+        return juce::Result::fail("The project file could not be opened.");
+    juce::var document;
+    const auto parsed = juce::JSON::parse(file.loadFileAsString(), document);
+    if (parsed.failed())
+        return parsed;
+    int version = 0;
+    if (!integer(document["version"], schemaVersion, schemaVersion, version))
+        return juce::Result::fail("Unsupported Looper project version.");
+
+    ProjectConfig next;
+    const auto grid = document["grid"];
+    int beats = 0, unit = 0;
+    if (!integer(grid["bpm"], 40, 240, next.grid.bpm) || !integer(grid["bars"], 1, 8, next.grid.bars)
+        || !integer(grid["beatsPerBar"], 3, 7, beats) || !integer(grid["beatUnit"], 4, 8, unit))
+        return juce::Result::fail("The project has invalid grid settings.");
+    const auto depth = grid["undoDepth"];
+    if (!depth.isVoid() && !integer(depth, 1, maxUndoDepth, next.grid.undoDepth))
+        return juce::Result::fail("The project has an invalid undo history depth.");
+    const auto meter = std::find_if(meters.begin(), meters.end(), [beats, unit](const Meter& entry)
+    {
+        return entry.beats == beats && entry.denominator == unit;
+    });
+    if (meter == meters.end())
+        return juce::Result::fail("The project uses an unsupported time signature.");
+    next.grid.meter = static_cast<int>(meter - meters.begin());
+
+    const auto trackList = document["tracks"];
+    const auto* entries = trackList.getArray();
+    int selected = 0;
+    if (entries == nullptr || entries->isEmpty() || entries->size() > maxTracks
+        || !integer(document["selectedTrack"], 1, entries->size(), selected))
+        return juce::Result::fail("The project has an invalid track list.");
+    next.selectedTrack = selected - 1;
+    next.tracks.clear();
+    for (const auto& entry : *entries)
+    {
+        ProjectTrack track;
+        const auto chain = entry["effects"];
+        const auto* effects = chain.getArray();
+        if (!integer(entry["input"], 1, 3, track.input)
+            || !boolean(entry["mute"], track.muted) || effects == nullptr || effects->size() > 1)
+            return juce::Result::fail("The project has invalid track settings or more than one effect on a track.");
+        const auto name = entry["name"];
+        const auto volume = entry["volume"];
+        if ((!name.isVoid() && (!text(name, track.name) || track.name.length() > 60))
+            || (!volume.isVoid() && !integer(volume, 0, 200, track.volume)))
+            return juce::Result::fail("The project has an invalid track name or volume.");
+        const auto midiInput = entry["midiInput"];
+        if (!midiInput.isVoid()
+            && (!text(midiInput["device"], track.midiInput.device)
+                || !integer(midiInput["channel"], 0, 16, track.midiInput.channel)))
+            return juce::Result::fail("The project has invalid track MIDI input settings.");
+        if (!effects->isEmpty() && !readEffect(effects->getReference(0), track.effect.emplace()))
+            return juce::Result::fail("The project contains an invalid VST3 effect.");
+        next.tracks.push_back(std::move(track));
+    }
+
+    const auto audio = document["audio"];
+    auto& device = next.audio.setup;
+    if (!text(audio["type"], next.audio.type) || next.audio.type.isEmpty()
+        || !text(audio["inputDevice"], device.inputDeviceName) || !text(audio["outputDevice"], device.outputDeviceName)
+        || !number(audio["sampleRate"], 0, 768000, device.sampleRate)
+        || !integer(audio["bufferSize"], 0, 1048576, device.bufferSize)
+        || !boolean(audio["defaultInputs"], device.useDefaultInputChannels)
+        || !boolean(audio["defaultOutputs"], device.useDefaultOutputChannels)
+        || !channels(audio["inputChannels"], device.inputChannels)
+        || !channels(audio["outputChannels"], device.outputChannels))
+        return juce::Result::fail("The project has invalid audio device settings.");
+
+    const auto midi = document["midi"];
+    const auto bindings = midi["mappings"];
+    if (!text(midi["device"], next.midi.device))
+        return juce::Result::fail("The project has invalid MIDI device settings.");
+    for (std::size_t index = 0; index < midiActions.size(); ++index)
+    {
+        int binding = 0;
+        const auto value = bindings[midiActions[index]];
+        if (value.isVoid() && index == static_cast<std::size_t>(PedalAction::undo))
+            continue;
+        if (!integer(value, 0, 0xffffff, binding))
+            return juce::Result::fail("The project has an invalid MIDI mapping.");
+        next.midi.mapping.assign(static_cast<PedalAction>(index), static_cast<std::uint32_t>(binding));
+    }
+
+    const auto click = document["metronome"];
+    int sound = 0;
+    double level = 0;
+    if (!integer(click["preCountBars"], 0, 4, next.preCountBars) || !integer(click["sound"], 0, 2, sound)
+        || !number(click["level"], 0, 1, level) || !boolean(click["playback"], next.playbackClick))
+        return juce::Result::fail("The project has invalid metronome settings.");
+    next.clickSound = static_cast<ClickSound>(sound);
+    next.clickLevel = static_cast<float>(level);
+    result = std::move(next);
+    return juce::Result::ok();
+}
+}

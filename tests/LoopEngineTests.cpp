@@ -8,8 +8,6 @@
 
 namespace
 {
-using looper::RecordMode;
-
 void expect(bool condition, const char* message)
 {
     if (!condition)
@@ -33,14 +31,13 @@ struct Harness
     }
 
     void process(std::size_t frames, bool recording = false,
-                 RecordMode mode = RecordMode::overdub,
                  const float* inputLeft = nullptr, const float* inputRight = nullptr,
                  bool monitor = false, bool muted = false)
     {
         left.fill(0.0f);
         right.fill(0.0f);
         engine.mix(inputLeft, inputRight, left.data(), right.data(), frames, transport.position(),
-                   transport.isRunning(), recording, mode, monitor, muted);
+                   transport.isRunning(), recording, monitor || recording, muted);
         transport.advance(frames, recording);
     }
 };
@@ -53,7 +50,7 @@ void stereoRecordingAndImmediateEdits()
     const Harness::Block otherChannel { 10, 20, 30, 40 };
     harness.process(3);
     expect(harness.transport.position() == 0, "The first take should start at the loop origin");
-    harness.process(4, true, RecordMode::overdub, guitar.data(), otherChannel.data());
+    harness.process(4, true, guitar.data(), otherChannel.data());
     expect(harness.left == guitar && harness.right == otherChannel,
            "Recording should monitor the stereo input once");
     harness.process(4);
@@ -62,16 +59,16 @@ void stereoRecordingAndImmediateEdits()
 
     harness.process(3);
     const Harness::Block extra { 5, 6, 0, 0 };
-    harness.process(2, true, RecordMode::overdub, extra.data());
+    harness.process(2, true, extra.data());
     expect(harness.left[0] == 9 && harness.left[1] == 7 && harness.right[0] == 45,
            "Overdub should start mid-loop, wrap and duplicate mono input");
-    harness.process(1, true, RecordMode::overwrite);
-    expect(harness.left[0] == 0 && harness.right[0] == 0,
-           "Overwrite should replace the current frame, including with silence");
+    harness.process(1, true);
+    expect(harness.left[0] == 2 && harness.right[0] == 20,
+           "Overdubbing silence should leave the current frame intact");
     harness.process(4);
-    expect(harness.left == Harness::Block { 3, 9, 7, 0 }
-           && harness.right == Harness::Block { 30, 45, 16, 0 },
-           "Playback should preserve untouched frames and include both edits");
+    expect(harness.left == Harness::Block { 3, 9, 7, 2 }
+           && harness.right == Harness::Block { 30, 45, 16, 20 },
+           "Playback should preserve untouched frames and include the overdub");
 }
 
 void monitoringAndMute()
@@ -79,10 +76,10 @@ void monitoringAndMute()
     Harness harness;
     harness.prepare(4);
     const Harness::Block input { 1, 2, 3, 4 };
-    harness.process(4, false, RecordMode::overdub, input.data(), nullptr, true);
+    harness.process(4, false, input.data(), nullptr, true);
     expect(harness.left == input && harness.right == input && harness.transport.position() == 0,
            "Input monitoring should work before recording without advancing the transport");
-    harness.process(4, true, RecordMode::overdub, input.data(), nullptr, true, true);
+    harness.process(4, true, input.data(), nullptr, true, true);
     expect(harness.left == Harness::Block {} && harness.right == Harness::Block {},
            "Mute should silence the loop and live monitor");
     harness.process(4);
@@ -102,25 +99,27 @@ void tracksShareTheTransportAndMaster()
     second.prepare(4);
     const Harness::Block original { 1, 2, 3, 4 };
     const Harness::Block lateTake { 10, 20, 30, 0 };
-    first.process(4, true, RecordMode::overdub, original.data());
+    first.process(4, true, original.data());
     first.process(2);
+    const auto priorMaster = first.left;
 
     const auto lateStart = first.transport.position();
     second.mix(lateTake.data(), nullptr, first.left.data(), first.right.data(), 3, lateStart,
-               true, true, RecordMode::overdub, false, false);
+               true, true, false, false);
+    expect(first.left == priorMaster, "An unmonitored track should record without adding its live input to the master");
     first.transport.advance(3, true);
     expect(first.transport.position() == 1, "The shared transport should wrap once for all tracks");
 
     const auto playbackStart = first.transport.position();
     first.process(4);
     second.mix(nullptr, nullptr, first.left.data(), first.right.data(), 4, playbackStart,
-               true, false, RecordMode::overdub, false, false);
+               true, false, false, false);
     expect(first.left == Harness::Block { 2, 13, 24, 31 } && first.left == first.right,
            "A late take should align with the first track across the wrap and sum to stereo");
 
     first.process(4);
     second.mix(nullptr, nullptr, first.left.data(), first.right.data(), 4, playbackStart,
-               true, false, RecordMode::overdub, false, true);
+               true, false, false, true);
     expect(first.left == Harness::Block { 2, 3, 4, 1 } && first.left == first.right,
            "Muting the second track should leave the first track on the master");
 }
@@ -130,7 +129,7 @@ void stoppingRewindsAndKeepsTheTake()
     Harness harness;
     harness.prepare(4);
     const Harness::Block input { 1, 2, 3, 4 };
-    harness.process(4, true, RecordMode::overdub, input.data());
+    harness.process(4, true, input.data());
     harness.process(2);
     harness.transport.stop();
     harness.process(2);
@@ -141,6 +140,133 @@ void stoppingRewindsAndKeepsTheTake()
     harness.process(4);
     expect(harness.left == input && harness.right == input,
            "Play should resume the stored take from the start");
+}
+
+void trackVolumeDoesNotChangeRecordedAudio()
+{
+    looper::LoopEngine track;
+    track.prepare(4, 2.0f);
+    const std::array<float, 4> input { 0.125f, 0.25f, 0.375f, 0.5f };
+    std::array<float, 4> left {}, right {};
+    track.mix(input.data(), nullptr, left.data(), right.data(), input.size(), 0,
+              true, true, true, false, 2.0f);
+    expect(left == std::array<float, 4> { 0.25f, 0.5f, 0.75f, 1.0f } && left == right,
+           "A track at 200 percent should double the stereo monitor signal");
+
+    left.fill(0);
+    right.fill(0);
+    track.mix(nullptr, nullptr, left.data(), right.data(), input.size(), 0,
+              true, false, false, false, 0.0f);
+    expect(left == std::array<float, 4> { 0.25f, 0.375f, 0.375f, 0.25f },
+           "A live gain change should ramp across the block");
+
+    left.fill(0);
+    right.fill(0);
+    track.mix(nullptr, nullptr, left.data(), right.data(), input.size(), 0,
+              true, false, false, false, 0.0f);
+    expect(left == std::array<float, 4> {} && right == left,
+           "Zero track gain should silence playback");
+
+    track.mix(nullptr, nullptr, nullptr, nullptr, input.size(), 0,
+              true, false, false, false, 1.0f);
+    track.mix(nullptr, nullptr, left.data(), right.data(), input.size(), 0,
+              true, false, false, false, 1.0f);
+    expect(left == input && right == input, "Changing track gain should leave the stored take intact");
+}
+
+void undoCancelsOnlyTheCurrentPass()
+{
+    Harness harness;
+    harness.prepare(4);
+    const Harness::Block first { 1, 2, 3, 4 };
+    const Harness::Block second { 8, 8, 8, 8 };
+    harness.process(4, true, first.data());
+    harness.engine.undo(true);
+    expect(harness.engine.history().completed[0].end == 4,
+           "Cancelling immediately after a wrap must keep the completed pass");
+
+    harness.process(2, true, second.data());
+    expect(harness.engine.history().active.end == 2, "The active lane should report its exact captured range");
+    const auto position = harness.transport.position();
+    harness.engine.undo(true);
+    expect(harness.transport.position() == position && harness.engine.history().active.end == 0,
+           "Undo should discard the active pass without moving the shared playhead");
+    harness.process(4);
+    expect(harness.left == Harness::Block { 3, 4, 1, 2 }, "Undo should leave the earlier pass audible");
+
+    harness.process(1, true, second.data());
+    harness.process(1);
+    expect(harness.engine.history().completed[1].begin == 2 && harness.engine.history().completed[1].end == 3,
+           "Ending a take mid-loop should save only its recorded range");
+    harness.engine.undo(false);
+    harness.process(4);
+    expect(harness.left == first && harness.right == first, "Playback Undo should remove the newest completed pass");
+}
+
+void foldingPreservesAudioAndLimitsUndoDepth()
+{
+    constexpr std::size_t frames = 401;
+    looper::LoopEngine track;
+    track.prepare(frames, 1.0f, 2, 4);
+    std::array<float, frames> input {}, output {};
+    for (int value : { 1, 2, 4, 8 })
+    {
+        input.fill(static_cast<float>(value));
+        track.mix(input.data(), nullptr, nullptr, nullptr, frames, 0, true, true, false, false);
+    }
+    expect(track.history().baseBeats == 0b1111 && track.history().completed[1].end == frames,
+           "The oldest passes should join the base at the configured depth");
+    track.mix(nullptr, nullptr, output.data(), nullptr, frames, 0, true, false, false, false);
+    for (float value : output)
+        expect(value == 15.0f, "Partially folded base and retained passes should play without duplication or gaps");
+
+    track.undo(false);
+    track.undo(false);
+    track.undo(false);
+    output.fill(0);
+    track.mix(nullptr, nullptr, output.data(), nullptr, frames, 0, true, false, false, false);
+    for (float value : output)
+        expect(value == 3.0f, "Undo should retain the audio that was folded into the base");
+
+    const float sample = 1.0f;
+    for (int pass = 0; pass < 1000; ++pass)
+    {
+        const auto position = static_cast<std::size_t>(pass) % frames;
+        track.mix(&sample, nullptr, nullptr, nullptr, 1, position, true, true, false, false);
+        if (position != frames - 1)
+            track.undo(true);
+    }
+    output.fill(0);
+    track.mix(nullptr, nullptr, output.data(), nullptr, frames, 0, true, false, false, false);
+    expect(output[0] == 3.0f && output[frames - 1] == 5.0f,
+           "Repeatedly cancelling short takes should recycle history pages and keep only completed audio");
+}
+
+void waveformPeaksFollowTheStagingAudio()
+{
+    looper::LoopEngine track;
+    track.prepare(384, 1.0f, 1);
+    const float quiet = 0.125f, peak = -0.5f, opposite = 0.5f, third = 0.25f;
+    track.mix(&quiet, &peak, nullptr, nullptr, 1, 150, true, true, false, false);
+    expect(track.waveformBinCount() == 3 && track.waveformPeaks()[looper::activeWaveformLane][1] == 0.5f,
+           "An active waveform should show the largest absolute peak across both channels");
+    track.finishTake();
+    expect(track.waveformPeaks()[1][1] == 0.5f && track.waveformPeaks()[looper::activeWaveformLane][1] == 0.0f,
+           "Finishing a pass should move its waveform into the retained lane");
+
+    track.mix(nullptr, &opposite, nullptr, nullptr, 1, 150, true, true, false, false);
+    track.finishTake();
+    track.mix(nullptr, nullptr, nullptr, nullptr, 1, 0, true, false, false, false);
+    expect(track.waveformPeaks()[0][1] == 0.5f, "Folding should move the actual audio peak into the base waveform");
+
+    track.mix(&third, nullptr, nullptr, nullptr, 1, 256, true, true, false, false);
+    track.finishTake();
+    track.mix(nullptr, nullptr, nullptr, nullptr, 1, 0, true, false, false, false);
+    expect(track.waveformPeaks()[0][1] == 0.125f && track.waveformPeaks()[1][2] == 0.25f,
+           "The base waveform should reflect cancellation between folded passes");
+    track.undo(false);
+    expect(track.waveformPeaks()[1][2] == 0.0f && track.waveformPeaks()[0][1] == 0.125f,
+           "Undo should remove the retained waveform while keeping the base peak");
 }
 
 void countInEndsInsideTheCallback()
@@ -201,6 +327,12 @@ void pedalMappingMatchesPressesAndKeepsBindingsUnique()
            && mapping.find(pedalTrigger(ccOtherValue, 3)) == PedalAction::none
            && mapping.find(pedalTrigger(otherChannel, 3)) == PedalAction::none,
            "Releases, other CC values and other channels should not trigger a binding");
+    expect(mapping.reserves(ccRelease, 3) && mapping.reserves(noteOff, 3)
+           && mapping.reserves(ccOtherValue, 3) && !mapping.reserves(otherChannel, 3),
+           "Mapped controls should stay out of the effect MIDI stream, including releases");
+    const std::uint8_t expressionMinimum[] { 0xb2, 11, 0 }, expressionMaximum[] { 0xb2, 11, 127 };
+    expect(!mapping.reserves(expressionMinimum, 3) && !mapping.reserves(expressionMaximum, 3),
+           "An unmapped expression control should pass through at both ends of its range");
     mapping.assign(PedalAction::record, pedalTrigger(note, 3));
     expect(mapping.get(PedalAction::previous) == 0
            && mapping.find(pedalTrigger(note, 3)) == PedalAction::record,
@@ -217,6 +349,10 @@ int main()
     monitoringAndMute();
     tracksShareTheTransportAndMaster();
     stoppingRewindsAndKeepsTheTake();
+    trackVolumeDoesNotChangeRecordedAudio();
+    undoCancelsOnlyTheCurrentPass();
+    foldingPreservesAudioAndLimitsUndoDepth();
+    waveformPeaksFollowTheStagingAudio();
     countInEndsInsideTheCallback();
     playbackClickFollowsTheLoopAcrossBlockBoundaries();
     pedalMappingMatchesPressesAndKeepsBindingsUnique();

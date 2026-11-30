@@ -4,7 +4,7 @@ Draft v0.4
 
 ## Live setup
 
-The first version targets Windows, an SSL audio interface using ASIO, and a four-switch MIDI pedal. The dark performance view runs in a resizable window and supports fullscreen. All live track controls fit in the performance view with no scrolling or overlapping windows. VST3 effect editing happens outside the live view in a separate editor window.
+The first version targets Windows, an SSL audio interface using ASIO, and a four-switch MIDI pedal. The dark performance view runs in a resizable window and supports fullscreen. The main window contains live controls and entry points to offline setup. A small button on each track opens the separate Track Setup window for audio input, effect MIDI routing, and effects. Global Setup contains the audio device, grid settings, pedal MIDI Learn, and project management. VST3 plugins open their own editor windows. All live track controls fit in the performance view with no scrolling or overlapping windows.
 
 ## Projects and timing
 
@@ -22,13 +22,14 @@ The first version targets Windows, an SSL audio interface using ASIO, and a four
 ## Recording and undo
 
 - Each track is either playing or recording during live operation. Mute is a separate control. An empty track can be selected and recorded.
-- After the first pre-count, the Record control switches between playing and recording immediately at the current loop position. The selected mode determines what gets written. Changing mode during a take takes effect immediately.
-- **Overdub** adds the incoming audio to the existing loop region as the playhead passes it. **Overwrite** replaces the region covered by the recording, including captured silence. The draft assumes untouched regions keep their previous audio and recording continues across loop boundaries until toggled off.
-- The draft assumes one undo per track, restoring the loop as it was before the most recent recording gesture, even if that gesture ran across several loop passes. Confirm what Undo should do if pressed during an active take.
+- After the first pre-count, the Record control switches between playing and recording immediately at the current loop position.
+- Recording overdubs the incoming audio onto the existing loop region as the playhead passes it. Untouched regions keep their previous audio, and recording continues across loop boundaries until toggled off.
+- Each track has a base loop and stacked staging passes. Wrapping the loop or ending a take finalizes the current nonempty pass. Keep one to four completed passes per track, with the depth chosen in Grid Setup. The oldest retained pass folds into the base when a new pass would exceed that depth.
+- During recording or pre-count, Undo stops recording and discards the current pass. Immediately after a wrap, Undo stops recording and keeps the completed pass if the next pass is empty. During playback, Undo removes the most recent retained pass. The shared transport continues at its current position.
 
 ## Touch and MIDI pedal
 
-- Keep track selection, recording state, record mode, mute state, and loop position visible during performance. Provide large touch targets for Record, Mute, and Undo, and make the selected track easy to identify while using the pedal.
+- Keep track selection, recording state, mute state, and loop position visible during performance. Provide large touch targets for Record, Mute, and Undo, and make the selected track easy to identify while using the pedal.
 - Map the four footswitches to Previous Track, Next Track, Record for the selected track, and Undo for the selected track. The draft treats the Record switch as a toggle. On the first take it starts the pre-count.
 - Size and position the transport and track areas proportionally to the available window content area. Recalculate the track grid and control sizes when the window resizes or enters fullscreen.
 - Keep all configured tracks and their live controls visible together. Use a minimum window size that accounts for the track count and keeps controls readable and usable by touch. Verify the layout at multiple window sizes and Windows display scaling settings.
@@ -40,7 +41,7 @@ The first version targets Windows, an SSL audio interface using ASIO, and a four
 
 ## Decisions for the next revision
 
-1. **Live controls.** During an active take, should Undo cancel the take and return to playback? Can several tracks record at once, or should recording a second track end the first take? Should a muted track still accept recording?
+1. **Live controls.** Can several tracks record at once, or should recording a second track end the first take? Should a muted track still accept recording?
 2. **First-take behavior.** Which pre-count lengths should be offered, and should clearing all loops or reopening an empty project reset the first-take pre-count?
 3. **Test setup.** Which SSL model, instrument or plugin, and MIDI pedal model should the first hardware pass cover?
 4. **Track count.** Should the count be adjustable after project creation? What is the largest track count you expect to use live?

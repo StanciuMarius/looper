@@ -6,7 +6,8 @@
 
 namespace looper
 {
-enum class PedalAction { previous, next, record, none };
+enum class PedalAction { previous, next, record, undo, none };
+constexpr auto pedalActionCount = static_cast<std::size_t>(PedalAction::none);
 
 // A MIDI channel message captured from a footswitch. Ignore releases and non-channel messages.
 inline std::uint32_t pedalTrigger(const std::uint8_t* bytes, int size) noexcept
@@ -52,7 +53,19 @@ public:
         return PedalAction::none;
     }
 
+    bool reserves(const std::uint8_t* bytes, int size) const noexcept
+    {
+        if (size < 2)
+            return false;
+        const auto status = static_cast<std::uint32_t>((bytes[0] & 0xf0) == 0x80 ? bytes[0] + 0x10 : bytes[0]);
+        const auto control = (status << 8) | bytes[1];
+        for (const auto trigger : triggers)
+            if (trigger != 0 && (trigger >> 8) == control)
+                return true;
+        return false;
+    }
+
 private:
-    std::array<std::uint32_t, 3> triggers {};
+    std::array<std::uint32_t, pedalActionCount> triggers {};
 };
 }

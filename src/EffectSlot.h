@@ -16,11 +16,10 @@ public:
 
     void prepare(double sampleRate, int blockSize);
     void release();
-    bool process(const float*& left, const float*& right, int frames);
+    bool process(const float*& left, const float*& right, int frames, juce::MidiBuffer& midi);
 
 private:
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     juce::AudioBuffer<float> scratch;
-    juce::MidiBuffer midi;
     bool prepared = false;
 };
