@@ -2,28 +2,44 @@
 
 namespace looper
 {
+void LoopTransport::prepare(std::size_t frames) noexcept
+{
+    length = frames;
+    stop();
+}
+
+void LoopTransport::stop() noexcept
+{
+    playhead = 0;
+    running = false;
+}
+
+void LoopTransport::advance(std::size_t frames, bool start) noexcept
+{
+    running |= start && length != 0;
+    if (running)
+        playhead = (playhead + frames) % length;
+}
+
 void LoopEngine::prepare(std::size_t loopFrames)
 {
     loop.assign(loopFrames, StereoFrame{});
-    playhead = 0;
-    started = false;
 }
 
-void LoopEngine::process(const float* inputLeft, const float* inputRight,
-                         float* outputLeft, float* outputRight, std::size_t frames,
-                         bool recording, RecordMode mode, bool monitor, bool muted) noexcept
+void LoopEngine::mix(const float* inputLeft, const float* inputRight,
+                     float* outputLeft, float* outputRight, std::size_t frames,
+                     std::size_t position, bool playing, bool recording, RecordMode mode,
+                     bool monitor, bool muted) noexcept
 {
-    started |= recording && !loop.empty();
-
     for (std::size_t i = 0; i < frames; ++i)
     {
         const auto left = inputLeft ? inputLeft[i] : 0.0f;
         const StereoFrame input { left, inputRight ? inputRight[i] : left };
         StereoFrame playback;
 
-        if (started)
+        if ((playing || recording) && !loop.empty())
         {
-            auto& stored = loop[playhead];
+            auto& stored = loop[position];
             playback = stored;
             if (recording)
             {
@@ -33,15 +49,15 @@ void LoopEngine::process(const float* inputLeft, const float* inputRight,
                 stored = { playback.left + input.left, playback.right + input.right };
             }
 
-            if (++playhead == loop.size())
-                playhead = 0;
+            if (++position == loop.size())
+                position = 0;
         }
 
         const auto live = recording || monitor ? input : StereoFrame{};
-        if (outputLeft)
-            outputLeft[i] = muted ? 0.0f : playback.left + live.left;
-        if (outputRight)
-            outputRight[i] = muted ? 0.0f : playback.right + live.right;
+        if (!muted && outputLeft)
+            outputLeft[i] += playback.left + live.left;
+        if (!muted && outputRight)
+            outputRight[i] += playback.right + live.right;
     }
 }
 }
