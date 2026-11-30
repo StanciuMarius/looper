@@ -1,5 +1,7 @@
 #include "EffectSlot.h"
 #include "LoopEngine.h"
+#include "Metronome.h"
+#include "MidiSetup.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
 
@@ -17,9 +19,9 @@ constexpr std::array<Meter, 5> meters {{ { 3, 4 }, { 4, 4 }, { 5, 4 }, { 6, 8 },
 
 struct Grid
 {
-    int bpm = 120;
+    int bpm = 90;
     int meter = 1;
-    int bars = 1;
+    int bars = 4;
 
     int beatsPerBar() const { return meters[static_cast<std::size_t>(meter)].beats; }
     int beats() const { return bars * beatsPerBar(); }
@@ -47,19 +49,18 @@ public:
 class Track final : public juce::Component
 {
 public:
-    explicit Track(int number)
+    explicit Track(int number) : name("Track " + juce::String(number))
     {
-        title.setText("Track " + juce::String(number), juce::dontSendNotification);
-        for (auto* control : std::array<juce::Component*, 7> {
-                 &title, &record, &monitor, &mute, &mode, &input, &effects })
+        select.setButtonText(name);
+        select.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff345c63));
+        for (auto* control : std::array<juce::Component*, 6> {
+                 &select, &monitor, &mute, &mode, &input, &effects })
             addAndMakeVisible(*control);
 
-        record.onClick = [this] { recording.store(!recording.load()); };
         monitor.setClickingTogglesState(true);
         monitor.onClick = [this] { monitoring.store(monitor.getToggleState()); };
         mute.setClickingTogglesState(true);
         mute.onClick = [this] { muted.store(mute.getToggleState()); };
-        record.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff9e4051));
         mute.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff896136));
         monitor.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff345c63));
 
@@ -89,8 +90,7 @@ public:
                               juce::roundToInt(area.getWidth() * width),
                               juce::roundToInt(area.getHeight() * 0.86f));
         };
-        place(title, 0.00f, 0.13f);
-        place(record, 0.14f, 0.16f);
+        place(select, 0.00f, 0.29f);
         place(mode, 0.31f, 0.19f);
         place(input, 0.51f, 0.15f);
         place(monitor, 0.67f, 0.13f);
@@ -98,14 +98,12 @@ public:
         place(effects, 0.90f, 0.10f);
     }
 
-    void update(bool ready, bool secondInput)
+    void update(bool selected, bool secondInput, bool counting)
     {
         const auto choice = inputId.load();
         input.setItemEnabled(3, secondInput || choice == 3);
-        record.setEnabled(ready && (choice != 3 || secondInput));
-        const auto active = recording.load();
-        record.setButtonText(active ? "End take" : "Record");
-        record.setToggleState(active, juce::dontSendNotification);
+        select.setToggleState(selected, juce::dontSendNotification);
+        select.setButtonText(recording.load() ? name + (counting ? "  |  Armed" : "  |  REC") : name);
     }
 
     looper::LoopEngine engine;
@@ -115,11 +113,12 @@ public:
     std::atomic<int> inputId { 1 };
     std::atomic<std::uint64_t> writtenBeats { 0 };
     int effectId = 1;
+    juce::TextButton select;
     juce::TextButton effects { "FX" };
 
 private:
-    juce::Label title;
-    juce::TextButton record { "Record" }, monitor { "Monitor" }, mute { "Mute" };
+    juce::String name;
+    juce::TextButton monitor { "Monitor" }, mute { "Mute" };
     juce::ComboBox mode, input;
 };
 
@@ -132,16 +131,19 @@ public:
     {
         juce::XmlElement preferredDevice("DEVICESETUP");
         preferredDevice.setAttribute("deviceType", "ASIO");
+        preferredDevice.setAttribute("audioDeviceName", "SSL ASIO Driver 1");
         devices.initialise(2, 2, &preferredDevice, false);
         deviceSettings = std::make_unique<juce::AudioDeviceSelectorComponent>(
             devices, 1, 2, 2, 2, false, false, false, false);
         addChildComponent(*deviceSettings);
+        addChildComponent(midiSetup);
 
         for (int index = 0; index < maxTracks; ++index)
         {
             tracks[static_cast<std::size_t>(index)] = std::make_unique<Track>(index + 1);
             auto& track = trackAt(index);
             addChildComponent(track);
+            track.select.onClick = [this, index] { selectTrack(index); };
             track.effects.onClick = [this, index]
             {
                 effectTrack = index;
@@ -150,22 +152,29 @@ public:
             };
         }
 
-        for (auto* control : std::array<juce::Component*, 4> {
-                 &status, &settingsButton, &gridButton, &transportButton })
+        for (auto* control : std::array<juce::Component*, 7> {
+                 &status, &settingsButton, &gridButton, &transportButton, &clickButton,
+                 &recordButton, &midiButton })
             addAndMakeVisible(*control);
         for (auto* control : std::array<juce::Component*, 13> {
                  &doneButton, &effectTitle, &effectBox, &editorButton, &effectStatus,
                  &tempoLabel, &meterLabel, &barsLabel, &countLabel, &tempoBox, &meterBox, &barsBox, &countBox })
             addChildComponent(*control);
         addChildComponent(gridStatus);
+        for (auto* control : clickSettings())
+            addChildComponent(*control);
 
         settingsButton.onClick = [this] { showPanel(Panel::audio); };
         gridButton.onClick = [this] { showPanel(Panel::grid); };
+        midiButton.onClick = [this] { showPanel(Panel::midi); };
+        recordButton.setEnabled(false);
+        recordButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff9e4051));
+        recordButton.onClick = [this] { toggleSelectedRecording(); };
         doneButton.onClick = [this] { showPanel(Panel::live); };
         transportButton.setEnabled(false);
         transportButton.onClick = [this]
         {
-            if (transportRunning.load())
+            if (transportRunning.load() || countBeat.load() != 0)
             {
                 stopRecording();
                 playRequested.store(false);
@@ -176,6 +185,14 @@ public:
                 playRequested.store(true);
             }
         };
+        clickButton.setClickingTogglesState(true);
+        clickButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff345c63));
+        clickButton.onClick = [this]
+        {
+            const auto enabled = clickButton.getToggleState();
+            playbackClick.store(enabled);
+            clickButton.setButtonText(enabled ? "Click on" : "Click off");
+        };
         effectBox.setTextWhenNothingSelected("Scanning for VST3 effects...");
         effectBox.setEnabled(false);
         effectBox.onChange = [this] { selectEffect(); };
@@ -185,6 +202,28 @@ public:
         meterLabel.setText("Time signature", juce::dontSendNotification);
         barsLabel.setText("Loop length (bars)", juce::dontSendNotification);
         countLabel.setText("Tracks", juce::dontSendNotification);
+        preCountLabel.setText("First-take count-in", juce::dontSendNotification);
+        clickSoundLabel.setText("Click sound", juce::dontSendNotification);
+        clickLevelLabel.setText("Click level", juce::dontSendNotification);
+        preCountBox.addItem("Off", 1);
+        for (int bars = 1; bars <= 4; ++bars)
+            preCountBox.addItem(juce::String(bars) + (bars == 1 ? " bar" : " bars"), bars + 1);
+        preCountBox.setSelectedId(2, juce::dontSendNotification);
+        preCountBox.onChange = [this] { preCountBars.store(preCountBox.getSelectedId() - 1); };
+        clickSoundBox.addItem("Tone", 1);
+        clickSoundBox.addItem("Wood", 2);
+        clickSoundBox.addItem("Bright", 3);
+        clickSoundBox.setSelectedId(1, juce::dontSendNotification);
+        clickSoundBox.onChange = [this]
+        {
+            if (clickSoundBox.getSelectedId() > 0)
+                clickSound.store(static_cast<looper::ClickSound>(clickSoundBox.getSelectedId() - 1));
+        };
+        clickLevelBox.setRange(0, 100, 1);
+        clickLevelBox.setTextValueSuffix("%");
+        clickLevelBox.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 58, 32);
+        clickLevelBox.setValue(35, juce::dontSendNotification);
+        clickLevelBox.onValueChange = [this] { clickLevel.store(static_cast<float>(clickLevelBox.getValue()) / 100.0f); };
         tempoBox.setSliderStyle(juce::Slider::IncDecButtons);
         tempoBox.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 70, 32);
         tempoBox.setRange(40, 240, 1);
@@ -204,7 +243,7 @@ public:
 
         showPanel(Panel::live);
         devices.addAudioCallback(this);
-        startTimerHz(30);
+        startTimerHz(60);
         scanner = std::thread([this]
         {
             try { scannedEffects = EffectSlot::scan(); }
@@ -250,6 +289,12 @@ public:
                     graphics.fillRect(juce::Rectangle<float>(
                         timeline.getX() + beatWidth * beat, y + 2, beatWidth, rowHeight - 4));
                 }
+            if (row == selectedTrack)
+            {
+                graphics.setColour(juce::Colour(0xff68b9b6));
+                graphics.drawRect(juce::Rectangle<float>(timeline.getX() + 1, y + 2,
+                                  timeline.getWidth() - 2, rowHeight - 4), 2.0f);
+            }
             graphics.setColour(juce::Colour(0xff15171c));
             graphics.drawHorizontalLine(juce::roundToInt(y), area.getX(), timeline.getRight());
         }
@@ -286,12 +331,16 @@ public:
         {
             return juce::Rectangle<float>(x * width, y * height, w * width, h * height).toNearestInt();
         };
-        status.setBounds(bounds(0.025f, 0.025f, 0.40f, 0.105f));
-        transportButton.setBounds(bounds(0.44f, 0.025f, 0.17f, 0.105f));
-        gridButton.setBounds(bounds(0.63f, 0.025f, 0.16f, 0.105f));
-        settingsButton.setBounds(bounds(0.80f, 0.025f, 0.175f, 0.105f));
+        status.setBounds(bounds(0.025f, 0.025f, 0.235f, 0.105f));
+        recordButton.setBounds(bounds(0.27f, 0.025f, 0.17f, 0.105f));
+        transportButton.setBounds(bounds(0.45f, 0.025f, 0.09f, 0.105f));
+        clickButton.setBounds(bounds(0.55f, 0.025f, 0.09f, 0.105f));
+        gridButton.setBounds(bounds(0.65f, 0.025f, 0.10f, 0.105f));
+        midiButton.setBounds(bounds(0.76f, 0.025f, 0.10f, 0.105f));
+        settingsButton.setBounds(bounds(0.87f, 0.025f, 0.105f, 0.105f));
         doneButton.setBounds(bounds(0.80f, 0.025f, 0.175f, 0.105f));
         deviceSettings->setBounds(bounds(0.05f, 0.16f, 0.90f, 0.81f));
+        midiSetup.setBounds(bounds(0.05f, 0.16f, 0.90f, 0.81f));
 
         const auto area = performanceArea();
         const auto rulerHeight = area.getHeight() * 0.12f;
@@ -310,17 +359,48 @@ public:
         for (std::size_t index = 0; index < labels.size(); ++index)
         {
             const auto y = 0.21f + 0.13f * static_cast<float>(index);
-            labels[index]->setBounds(bounds(0.05f, y, 0.31f, 0.10f));
-            controls[index]->setBounds(bounds(0.37f, y, 0.40f, 0.10f));
+            labels[index]->setBounds(bounds(0.04f, y, 0.16f, 0.10f));
+            controls[index]->setBounds(bounds(0.20f, y, 0.27f, 0.10f));
+        }
+        const auto clickControls = clickSettings();
+        for (std::size_t index = 0; index < clickControls.size(); index += 2)
+        {
+            const auto y = 0.21f + 0.13f * static_cast<float>(index / 2);
+            clickControls[index]->setBounds(bounds(0.53f, y, 0.16f, 0.10f));
+            clickControls[index + 1]->setBounds(bounds(0.69f, y, 0.27f, 0.10f));
         }
         gridStatus.setBounds(bounds(0.05f, 0.76f, 0.90f, 0.12f));
     }
 
 private:
     enum class AudioState { disconnected, needsAsio, needsChannels, ready, error, effectError, rateChanged };
-    enum class Panel { live, audio, grid, effects };
+    enum class Panel { live, audio, grid, effects, midi };
 
     Track& trackAt(int index) const { return *tracks[static_cast<std::size_t>(index)]; }
+
+    void selectTrack(int index)
+    {
+        selectedTrack = (index + trackCount) % trackCount;
+    }
+
+    bool canRecord(const Track& track) const
+    {
+        return state.load() == AudioState::ready && streaming.load()
+            && (track.inputId.load() != 3 || secondInput.load());
+    }
+
+    void toggleSelectedRecording()
+    {
+        auto& track = trackAt(selectedTrack);
+        if (panel == Panel::live && canRecord(track))
+            track.recording.store(!track.recording.load());
+    }
+
+    std::array<juce::Component*, 6> clickSettings()
+    {
+        return { &preCountLabel, &preCountBox, &clickSoundLabel, &clickSoundBox,
+                 &clickLevelLabel, &clickLevelBox };
+    }
 
     juce::Rectangle<float> performanceArea() const
     {
@@ -345,6 +425,10 @@ private:
         settingsButton.setVisible(panel == Panel::live);
         gridButton.setVisible(panel == Panel::live);
         transportButton.setVisible(panel == Panel::live);
+        clickButton.setVisible(panel == Panel::live);
+        recordButton.setVisible(panel == Panel::live);
+        midiButton.setVisible(panel == Panel::live);
+        midiSetup.setVisible(panel == Panel::midi);
         doneButton.setVisible(panel != Panel::live);
         deviceSettings->setVisible(panel == Panel::audio);
         for (int index = 0; index < maxTracks; ++index)
@@ -355,6 +439,8 @@ private:
         for (auto* control : std::array<juce::Component*, 9> {
                  &tempoLabel, &meterLabel, &barsLabel, &countLabel,
                  &tempoBox, &meterBox, &barsBox, &countBox, &gridStatus })
+            control->setVisible(panel == Panel::grid);
+        for (auto* control : clickSettings())
             control->setVisible(panel == Panel::grid);
         resized();
         repaint();
@@ -378,6 +464,7 @@ private:
         {
             grid = next;
             trackCount = nextCount;
+            selectedTrack = juce::jmin(selectedTrack, trackCount - 1);
             preparedSampleRate = 0.0;
         }
         devices.addAudioCallback(this);
@@ -448,6 +535,8 @@ private:
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override
     {
         stopRecording();
+        metronome.cancelCountIn();
+        countBeat.store(0);
         streaming.store(false);
         if (device->getTypeName() != "ASIO")
         {
@@ -481,6 +570,7 @@ private:
             {
                 loopFrames = static_cast<std::size_t>(std::llround(sampleRate * grid.seconds()));
                 transport.prepare(loopFrames);
+                metronome.prepare(sampleRate, loopFrames, grid.bars, grid.beatsPerBar());
                 transportRunning.store(false);
                 playheadFraction.store(0.0f);
                 for (int index = 0; index < trackCount; ++index)
@@ -506,6 +596,7 @@ private:
     void audioDeviceStopped() override
     {
         stopRecording();
+        countBeat.store(0);
         for (int index = 0; index < trackCount; ++index)
             trackAt(index).effect.release();
         auto previous = AudioState::ready;
@@ -516,6 +607,7 @@ private:
     {
         state.store(AudioState::error);
         stopRecording();
+        countBeat.store(0);
     }
 
     static void clearOutputs(float* const* outputs, int outputCount, int frames)
@@ -573,7 +665,10 @@ private:
         };
         std::array<TrackBlock, maxTracks> blocks {};
         if (stopRequested.exchange(false))
+        {
             transport.stop();
+            metronome.cancelCountIn();
+        }
         const auto play = playRequested.exchange(false);
         bool anyRecording = false;
         bool effectsOk = true;
@@ -601,30 +696,54 @@ private:
         {
             state.store(AudioState::effectError);
             stopRecording();
+            countBeat.store(0);
             clearOutputs(outputs, outputCount, frames);
             return;
         }
 
         master.clear(0, frames);
-        const auto startPlayback = play || anyRecording;
+        const auto frameCount = static_cast<std::size_t>(frames);
+        auto* left = master.getWritePointer(0);
+        auto* right = master.getWritePointer(1);
+        const auto sound = clickSound.load();
+        const auto level = clickLevel.load();
+        looper::Metronome::CountInBlock count;
+        if (anyRecording && !gridLocked.load())
+            count = metronome.renderCountIn(left, right, frameCount, preCountBars.load(), sound, level);
+        else
+            metronome.cancelCountIn();
+
+        const auto liveFrames = frameCount - count.frames;
+        const auto startPlayback = liveFrames != 0 && (play || anyRecording);
         const auto playing = transport.isRunning() || startPlayback;
         const auto position = transport.position();
-        const auto frameCount = static_cast<std::size_t>(frames);
         for (int index = 0; index < trackCount; ++index)
         {
             auto& track = trackAt(index);
             const auto& block = blocks[static_cast<std::size_t>(index)];
-            track.engine.mix(block.left, block.right, master.getWritePointer(0), master.getWritePointer(1),
-                             frameCount, position, playing, block.recording, track.recordMode.load(),
-                             block.monitor, track.muted.load());
-            if (block.recording)
-                markRecordedBeats(track, position, frameCount);
+            const auto mode = track.recordMode.load();
+            const auto muted = track.muted.load();
+            if (count.frames != 0)
+                track.engine.mix(block.left, block.right, left, right, count.frames, position,
+                                 false, false, mode, block.monitor || block.recording, muted);
+            if (liveFrames != 0)
+            {
+                track.engine.mix(block.left != nullptr ? block.left + count.frames : nullptr,
+                                 block.right != nullptr ? block.right + count.frames : nullptr,
+                                 left + count.frames, right + count.frames, liveFrames, position,
+                                 playing, block.recording, mode, block.monitor, muted);
+                if (block.recording)
+                    markRecordedBeats(track, position, liveFrames);
+            }
         }
+        if (playing && playbackClick.load())
+            metronome.renderPlayback(left + count.frames, right + count.frames, liveFrames, position, sound, level);
 
-        transport.advance(frameCount, startPlayback);
+        transport.advance(liveFrames, startPlayback);
         transportRunning.store(transport.isRunning(), std::memory_order_relaxed);
-        if (anyRecording)
+        if (anyRecording && liveFrames != 0)
             gridLocked.store(true);
+        countBeat.store(liveFrames == 0 ? count.beat : 0);
         playheadFraction.store(static_cast<float>(transport.position()) / static_cast<float>(loopFrames),
                                std::memory_order_relaxed);
         streaming.store(true, std::memory_order_relaxed);
@@ -636,6 +755,20 @@ private:
 
     void timerCallback() override
     {
+        using looper::PedalAction;
+        for (int event = 0; event < 128; ++event)
+        {
+            const auto action = midiSetup.poll(panel == Panel::live);
+            if (action == PedalAction::none)
+                break;
+            switch (action)
+            {
+                case PedalAction::previous: selectTrack(selectedTrack - 1); break;
+                case PedalAction::next: selectTrack(selectedTrack + 1); break;
+                case PedalAction::record: toggleSelectedRecording(); break;
+                case PedalAction::none: break;
+            }
+        }
         if (scanner.joinable() && scanFinished.load(std::memory_order_acquire))
         {
             scanner.join();
@@ -668,16 +801,30 @@ private:
             case AudioState::effectError: message = "Audio stopped. Check the track effects."; break;
             case AudioState::rateChanged: message = "Restore the original sample rate to play the loops."; break;
         }
+        const auto beat = countBeat.load();
+        if (ready && beat > 0)
+        {
+            const auto bar = (beat - 1) / grid.beatsPerBar() + 1;
+            const auto withinBar = (beat - 1) % grid.beatsPerBar() + 1;
+            message = "Count-in  |  Bar " + juce::String(bar) + "  |  Beat " + juce::String(withinBar);
+        }
         status.setText(message, juce::dontSendNotification);
         const auto locked = gridLocked.load();
-        transportButton.setEnabled(ready && locked);
-        transportButton.setButtonText(transportRunning.load() ? "Stop" : "Play");
+        transportButton.setEnabled(ready && (locked || beat != 0));
+        transportButton.setButtonText(transportRunning.load() || beat != 0 ? "Stop" : "Play");
+        preCountBox.setEnabled(!locked);
         for (auto* control : std::array<juce::Component*, 4> { &tempoBox, &meterBox, &barsBox, &countBox })
             control->setEnabled(!locked);
         gridStatus.setText(locked ? "Grid and track count are locked for this session." : "",
                            juce::dontSendNotification);
         for (int index = 0; index < trackCount; ++index)
-            trackAt(index).update(ready, secondInput.load());
+            trackAt(index).update(index == selectedTrack, secondInput.load(), beat != 0);
+        const auto& track = trackAt(selectedTrack);
+        const auto recording = track.recording.load();
+        recordButton.setEnabled(canRecord(track));
+        recordButton.setToggleState(recording, juce::dontSendNotification);
+        recordButton.setButtonText(juce::String(recording ? (beat != 0 ? "Cancel T" : "End take T") : "Record T")
+                                 + juce::String(selectedTrack + 1));
         if (panel == Panel::live)
             repaint();
     }
@@ -687,7 +834,10 @@ private:
     std::array<std::unique_ptr<Track>, maxTracks> tracks;
     Grid grid;
     int trackCount = 2;
+    int selectedTrack = 0;
+    MidiSetup midiSetup;
     looper::LoopTransport transport;
+    looper::Metronome metronome;
     juce::AudioBuffer<float> master;
     std::size_t loopFrames = 0;
     double preparedSampleRate = 0.0;
@@ -695,12 +845,21 @@ private:
     std::atomic<bool> streaming { false }, gridLocked { false }, secondInput { false };
     std::atomic<bool> transportRunning { false }, stopRequested { false }, playRequested { false };
     std::atomic<float> playheadFraction { 0.0f };
+    std::atomic<bool> playbackClick { false };
+    std::atomic<int> preCountBars { 1 }, countBeat { 0 };
+    std::atomic<looper::ClickSound> clickSound { looper::ClickSound::tone };
+    std::atomic<float> clickLevel { 0.35f };
 
     juce::TextButton settingsButton { "Audio setup" }, gridButton { "Grid setup" }, doneButton { "Done" };
     juce::TextButton transportButton { "Play" };
+    juce::TextButton clickButton { "Click off" };
+    juce::TextButton recordButton { "Record T1" }, midiButton { "MIDI setup" };
     juce::TextButton editorButton { "Open editor" };
     juce::ComboBox effectBox, meterBox, barsBox, countBox;
     juce::Slider tempoBox;
+    juce::ComboBox preCountBox, clickSoundBox;
+    juce::Slider clickLevelBox;
+    juce::Label preCountLabel, clickSoundLabel, clickLevelLabel;
     juce::Label status, effectTitle, effectStatus, tempoLabel, meterLabel, barsLabel, countLabel, gridStatus;
     std::unique_ptr<EffectWindow> editorWindow;
     juce::Array<juce::PluginDescription> scannedEffects;
