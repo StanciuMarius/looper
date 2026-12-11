@@ -32,4 +32,8 @@ if(LOOPER_BUILD_APP)
         JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(looper PRIVATE loop_engine juce::juce_audio_utils
         juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+    add_custom_command(TARGET looper POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/track-icons" "$<TARGET_FILE_DIR:looper>/track-icons"
+        VERBATIM)
 endif()

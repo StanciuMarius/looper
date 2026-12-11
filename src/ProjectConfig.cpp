@@ -91,7 +91,7 @@ bool readEffect(const juce::var& entry, ProjectEffect& effect)
         xml.setAttribute(property.name, property.value.toString());
     }
     if (!effect.plugin.loadFromXml(xml) || effect.plugin.pluginFormatName != "VST3"
-        || effect.plugin.fileOrIdentifier.isEmpty() || effect.plugin.isInstrument)
+        || effect.plugin.fileOrIdentifier.isEmpty())
         return false;
 
     juce::MemoryOutputStream stream;
@@ -124,13 +124,17 @@ juce::Result ProjectConfig::save(const juce::File& file) const
     for (const auto& track : tracks)
     {
         juce::Array<juce::var> effects;
-        if (track.effect)
-            effects.add(effectToJson(*track.effect));
-        trackList.add(object({ { "input", track.input },
+        for (const auto& effect : track.effects)
+            effects.add(effectToJson(effect));
+        auto entry = object({ { "input", track.input },
                               { "mute", track.muted }, { "effects", effects },
                               { "name", track.name }, { "volume", track.volume },
                               { "midiInput", object({ { "device", track.midiInput.device },
-                                                      { "channel", track.midiInput.channel } }) } }));
+                                                      { "channel", track.midiInput.channel } }) } });
+        if (!track.icon.png.isEmpty())
+            entry.getDynamicObject()->setProperty("iconPngBase64",
+                juce::Base64::toBase64(track.icon.png.getData(), track.icon.png.getSize()));
+        trackList.add(std::move(entry));
     }
     auto midiMappings = std::make_unique<juce::DynamicObject>();
     for (std::size_t index = 0; index < midiActions.size(); ++index)
@@ -203,21 +207,34 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
         ProjectTrack track;
         const auto chain = entry["effects"];
         const auto* effects = chain.getArray();
-        if (!integer(entry["input"], 1, 3, track.input)
-            || !boolean(entry["mute"], track.muted) || effects == nullptr || effects->size() > 1)
-            return juce::Result::fail("The project has invalid track settings or more than one effect on a track.");
+        if (!integer(entry["input"], 1, 4, track.input)
+            || !boolean(entry["mute"], track.muted) || effects == nullptr)
+            return juce::Result::fail("The project has invalid track settings.");
         const auto name = entry["name"];
         const auto volume = entry["volume"];
         if ((!name.isVoid() && (!text(name, track.name) || track.name.length() > 60))
             || (!volume.isVoid() && !integer(volume, 0, 200, track.volume)))
             return juce::Result::fail("The project has an invalid track name or volume.");
+        const auto icon = entry["iconPngBase64"];
+        if (!icon.isVoid())
+        {
+            const auto encoded = icon.toString();
+            juce::MemoryOutputStream bytes;
+            if (!icon.isString() || static_cast<std::size_t>(encoded.length()) > 4 * ((TrackIcon::maxPngBytes + 2) / 3)
+                || !juce::Base64::convertFromBase64(bytes, encoded))
+                return juce::Result::fail("The project has an invalid track icon.");
+            track.icon = TrackIcon::fromPng(bytes.getMemoryBlock());
+            if (!track.icon.image.isValid())
+                return juce::Result::fail("The project has an invalid track icon.");
+        }
         const auto midiInput = entry["midiInput"];
         if (!midiInput.isVoid()
             && (!text(midiInput["device"], track.midiInput.device)
                 || !integer(midiInput["channel"], 0, 16, track.midiInput.channel)))
             return juce::Result::fail("The project has invalid track MIDI input settings.");
-        if (!effects->isEmpty() && !readEffect(effects->getReference(0), track.effect.emplace()))
-            return juce::Result::fail("The project contains an invalid VST3 effect.");
+        for (const auto& effect : *effects)
+            if (!readEffect(effect, track.effects.emplace_back()))
+                return juce::Result::fail("The project contains an invalid VST3 effect.");
         next.tracks.push_back(std::move(track));
     }
 

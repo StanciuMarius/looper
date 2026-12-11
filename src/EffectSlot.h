@@ -11,7 +11,7 @@ public:
     static std::unique_ptr<juce::AudioPluginInstance> load(const juce::PluginDescription&,
                                                             double sampleRate, int blockSize,
                                                             juce::String& error);
-    void set(std::unique_ptr<juce::AudioPluginInstance> next) { plugin = std::move(next); }
+    explicit EffectSlot(std::unique_ptr<juce::AudioPluginInstance> next) : plugin(std::move(next)) {}
     juce::AudioPluginInstance* get() const noexcept { return plugin.get(); }
 
     void prepare(double sampleRate, int blockSize);
@@ -21,5 +21,7 @@ public:
 private:
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     juce::AudioBuffer<float> scratch;
-    bool prepared = false;
+    juce::MidiBuffer pluginMidi;
+    int audioInputs = 0, audioOutputs = 0;
+    bool acceptsMidi = false, producesMidi = false, prepared = false;
 };

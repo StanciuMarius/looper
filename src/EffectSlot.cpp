@@ -10,9 +10,7 @@ juce::Array<juce::PluginDescription> EffectSlot::scan()
         juce::OwnedArray<juce::PluginDescription> descriptions;
         format.findAllTypesForFile(descriptions, path);
         for (const auto* description : descriptions)
-            if (!description->isInstrument && description->numInputChannels > 0
-                && description->numOutputChannels > 0)
-                effects.add(*description);
+            effects.add(*description);
     }
     return effects;
 }
@@ -27,15 +25,24 @@ std::unique_ptr<juce::AudioPluginInstance> EffectSlot::load(
         return {};
 
     auto layout = instance->getBusesLayout();
+    const auto inputs = instance->getMainBusNumInputChannels();
+    const auto outputs = instance->getMainBusNumOutputChannels();
     for (auto& bus : layout.inputBuses)
         bus = juce::AudioChannelSet::disabled();
     for (auto& bus : layout.outputBuses)
         bus = juce::AudioChannelSet::disabled();
-    layout.inputBuses.set(0, juce::AudioChannelSet::stereo());
-    layout.outputBuses.set(0, juce::AudioChannelSet::stereo());
+    if (inputs > 0)
+        layout.inputBuses.set(0, juce::AudioChannelSet::stereo());
+    if (outputs > 0)
+        layout.outputBuses.set(0, juce::AudioChannelSet::stereo());
     if (!instance->setBusesLayout(layout))
     {
-        error = "This effect does not support stereo input and output.";
+        error = "The plugin could not be configured with stereo audio buses.";
+        return {};
+    }
+    if (outputs == 0 && !instance->acceptsMidi() && !instance->producesMidi())
+    {
+        error = "The plugin has no supported audio or MIDI processing.";
         return {};
     }
     return instance;
@@ -46,7 +53,12 @@ void EffectSlot::prepare(double sampleRate, int blockSize)
     if (plugin == nullptr)
         return;
 
-    scratch.setSize(2, blockSize);
+    audioInputs = plugin->getTotalNumInputChannels();
+    audioOutputs = plugin->getTotalNumOutputChannels();
+    acceptsMidi = plugin->acceptsMidi();
+    producesMidi = plugin->producesMidi();
+    scratch.setSize(juce::jmax(audioInputs, audioOutputs), blockSize);
+    pluginMidi.ensureSize(4096);
     plugin->setRateAndBufferSizeDetails(sampleRate, blockSize);
     plugin->prepareToPlay(sampleRate, blockSize);
     prepared = true;
@@ -68,7 +80,7 @@ bool EffectSlot::process(const float*& left, const float*& right, int frames, ju
     if (!prepared || frames > scratch.getNumSamples() || plugin->isSuspended())
         return false;
 
-    if (left != nullptr)
+    if (audioInputs > 0 && left != nullptr)
     {
         scratch.copyFrom(0, 0, left, frames);
         scratch.copyFrom(1, 0, right != nullptr ? right : left, frames);
@@ -77,9 +89,32 @@ bool EffectSlot::process(const float*& left, const float*& right, int frames, ju
     {
         scratch.clear(0, frames);
     }
-    juce::AudioBuffer<float> block(scratch.getArrayOfWritePointers(), 2, frames);
-    plugin->processBlock(block, midi);
-    left = block.getReadPointer(0);
-    right = block.getReadPointer(1);
+
+    juce::AudioBuffer<float> block(scratch.getArrayOfWritePointers(), scratch.getNumChannels(), frames);
+    if (acceptsMidi && producesMidi)
+    {
+        plugin->processBlock(block, midi);
+    }
+    else
+    {
+        pluginMidi.clear();
+        if (acceptsMidi)
+            pluginMidi.addEvents(midi, 0, frames, 0);
+        plugin->processBlock(block, pluginMidi);
+        if (producesMidi)
+            midi.addEvents(pluginMidi, 0, frames, 0);
+    }
+
+    if (audioOutputs > 0)
+    {
+        // A generator adds audio without consuming the incoming signal.
+        if (audioInputs == 0 && left != nullptr)
+        {
+            block.addFrom(0, 0, left, frames);
+            block.addFrom(1, 0, right != nullptr ? right : left, frames);
+        }
+        left = block.getReadPointer(0);
+        right = block.getReadPointer(1);
+    }
     return true;
 }

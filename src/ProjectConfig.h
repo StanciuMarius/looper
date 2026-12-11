@@ -4,6 +4,7 @@
 #include "LoopEngine.h"
 #include "Metronome.h"
 #include "MidiSetup.h"
+#include "TrackIcon.h"
 
 namespace looper
 {
@@ -35,10 +36,11 @@ struct ProjectTrack
 {
     int input = 1;
     bool muted = false;
-    std::optional<ProjectEffect> effect;
+    std::vector<ProjectEffect> effects;
     MidiSetup::TrackInput midiInput;
     juce::String name;
     int volume = 100;
+    TrackIcon icon;
 };
 
 struct ProjectAudio

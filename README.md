@@ -16,16 +16,22 @@ If MSVC reports `D8040` or `C1002` on the first build, set `$env:_CL_ = '/MP1 /Z
 
 ## Projects
 
-Open **Setup → Project** and use **Save** or **Save as** to write a JSON file with the audio driver, channel routing, rate and buffer size, MIDI device and learned switches, grid, metronome, and each track's controls and effect settings. Each track currently has one VST3 effect slot. The project keeps the plugin identity and its state. Reopening a project loads matching installed plugins and reports unavailable devices or effects.
+Open **Setup → Project** and use **Save** or **Save as** to write a JSON file with the audio driver, channel routing, rate and buffer size, MIDI device and learned switches, grid, metronome, and each track's controls and effect settings. The project keeps each track's FX chain in order, including each plugin's identity and state. Reopening a project loads matching installed plugins and reports unavailable devices or effects.
 
 Projects store configuration only. Saving leaves the current loops in memory. **New** or **Open** replaces the session with empty loops and asks before discarding existing takes. To reuse a hardware setup, save a project after choosing your ASIO driver and learning the MIDI switches, then open it at the next launch.
+
+## Track icons
+
+In **Track Setup**, choose **Open PNG** to add an icon beside the track name in the live view. The file picker starts in the bundled `track-icons` folder and can also open your own PNGs. **Clear** removes the icon. Project JSON embeds the chosen image, so it travels with the project file.
+
+The bundled guitar, keyboards, drums, saxophone, bass guitar, cello, and synth icons are from [Stage Keys by Beennnn, CC BY 4.0](assets/track-icons/ATTRIBUTION.md).
 
 ## Try the ASIO signal path
 
 1. Connect the interface before launching. Use **Setup → Audio device** to select a driver or change the channels. Enable one or two inputs and two outputs. A single input feeds both stereo channels.
 2. Use headphones at a low level. If your SSL has direct monitoring enabled, turn it down to hear the app's monitoring path clearly. Try a 128-sample buffer at 48 kHz if the driver offers it.
 3. In **Setup → Grid**, choose tempo, time signature, one to eight bars, and one to eight tracks. These settings lock after the first take begins. If you change the ASIO sample rate after recording, restore the original sample rate to play the stored loops.
-4. Use the small **Setup** button next to a track to open **Track Setup**. Choose **ASIO 1+2**, **ASIO 1**, or **ASIO 2** as its input. These are the first and second enabled inputs. Close Track Setup and highlight a track to hear its live input, including its effect.
+4. Use the small **Setup** button next to a track to open **Track Setup**. Choose **ASIO 1+2**, **ASIO 1**, **ASIO 2**, or **None** as its audio input. These are the first and second enabled inputs. Close Track Setup and highlight a track to hear its live input, including its FX chain.
 5. Tap the single **Record** button in the top bar to record the highlighted track. Reselect the track and tap **End take** to keep its loop playing. Later takes enter at the moving playhead. Other tracks can keep recording while monitoring follows the highlight.
 6. Name each track in **Track Setup**. In the live view, use its vertical fader to set playback and monitoring volume from **0%** to **200%**. The default **100%** is at the midpoint. Fader changes and **Mute** leave the recorded audio intact. The project saves track names and fader levels.
 7. Tap **Stop** to end active takes and rewind all loops. Tap **Play** to restart playback at bar one, or **Record** to start a new take there. The highlighted track still passes live input while playback is stopped.
@@ -34,7 +40,7 @@ Projects store configuration only. Saving leaves the current loops in memory. **
 
 The first **Record** starts a one-bar count-in by default. You can hear the highlighted track during the count, and armed tracks start writing on the next downbeat. Use **Stop** or cancel the armed tracks to cancel the count-in. Once the first take starts, later recordings enter at the current playhead without another count-in.
 
-In **Setup → Grid**, set the first-take count-in to **Off** or **1–4 bars**, and choose the **Tone**, **Wood**, or **Bright** click and its level. The live **Click** button controls playback clicks independently of the count-in. The click accents each bar's downbeat and goes to the stereo master without being written into any track.
+In **Setup → Grid**, set the first-take count-in to **Off** or **1–4 bars**, and choose the **Tone**, **Wood**, or **Bright** click and its level. The live metronome icon toggles playback clicks independently of the count-in. The click accents each bar's downbeat and goes to the stereo master without being written into any track.
 
 ## Undo and staging lanes
 
@@ -48,13 +54,13 @@ Open global **Setup → Pedal MIDI Learn**, select the pedal's MIDI input, then 
 
 MIDI learn accepts Note On, Program Change, and nonzero Control Change values. CC bindings match the value learned on the press. Note releases and CC value zero are ignored.
 
-## Use a VST3 effect
+## Build a VST3 FX chain
 
-At startup, Looper scans the standard Windows VST3 locations, including `C:\Program Files\Common Files\VST3`. Use **Track Setup** to select a track and its stereo VST3 effect. Use **Open editor** to adjust the plugin in its own window, then **Done** to return to the performance view. Restart Looper to pick up newly installed plugins.
+At startup, Looper scans the standard Windows VST3 locations, including `C:\Program Files\Common Files\VST3`. In **Track Setup**, choose a plugin and select **Add** to append it. Select a numbered entry in **FX chain** to move it **Up** or **Down**, remove it, or open its editor. Restart Looper to pick up newly installed plugins.
 
-In the same panel, select an optional MIDI input and channel for the effect. The track keeps its ASIO audio input, so an effect can process guitar audio while an expression pedal sends CC messages. Assign the expression CC inside the plugin if it requires MIDI Learn. When a device is shared with Looper's transport controls, the learned Looper switches are reserved for navigation and recording. Save the project to keep the track MIDI input and channel.
+Select the track's audio and MIDI inputs in the same window. For example, route guitar audio and an expression pedal into the chain, or set audio input to **None** and use a MIDI keyboard with a VST3 instrument. When a device is shared with Looper's transport controls, the learned Looper switches are reserved for navigation and recording.
 
-The effect processes the live input before monitoring and recording. Recorded audio plays back with the effect already applied. Plugins run in the Looper process, and this prototype does not compensate for latency introduced by an effect.
+The chain runs from top to bottom. Audio passes through plugins with no audio output, and MIDI passes through plugins with no MIDI output, including audio effects that use MIDI CC. Plugins with MIDI input and output forward their resulting MIDI. An instrument with no audio input adds its sound to any incoming audio. Looper captures the final stereo output, so recorded takes already include the chain. Plugin latency is uncompensated.
 
 ## Run the engine tests without an audio device
 

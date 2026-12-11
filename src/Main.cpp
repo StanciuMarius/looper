@@ -2,6 +2,7 @@
 #include "LoopEngine.h"
 #include "Metronome.h"
 #include "MidiSetup.h"
+#include "PerformanceButton.h"
 #include "ProjectConfig.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -94,6 +95,51 @@ public:
     }
 };
 
+class TrackSelectButton final : public juce::TextButton
+{
+public:
+    void setIcon(juce::Image next)
+    {
+        icon = std::move(next);
+        repaint();
+    }
+
+    void paintButton(juce::Graphics& graphics, bool highlighted, bool down) override
+    {
+        if (!icon.isValid())
+        {
+            TextButton::paintButton(graphics, highlighted, down);
+            return;
+        }
+
+        auto& appearance = getLookAndFeel();
+        const auto selected = getToggleState();
+        appearance.drawButtonBackground(graphics, *this,
+            findColour(selected ? buttonOnColourId : buttonColourId), highlighted, down);
+        auto area = getLocalBounds().reduced(7, 3);
+        const auto iconSize = juce::jmin(42, area.getHeight(), area.getWidth() / 3);
+        const auto iconArea = area.removeFromLeft(iconSize).withSizeKeepingCentre(iconSize, iconSize);
+        graphics.setOpacity(isEnabled() ? 1.0f : 0.55f);
+        graphics.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+        graphics.drawImageWithin(icon, iconArea.getX(), iconArea.getY(), iconArea.getWidth(), iconArea.getHeight(),
+                                 juce::RectanglePlacement::centred);
+        area.removeFromLeft(6);
+        graphics.setFont(appearance.getTextButtonFont(*this, getHeight()));
+        graphics.setColour(findColour(selected ? textColourOnId : textColourOffId)
+                           .withMultipliedAlpha(isEnabled() ? 1.0f : 0.55f));
+        graphics.drawFittedText(getButtonText(), area, juce::Justification::centredLeft, 2);
+    }
+
+private:
+    juce::Image icon;
+};
+
+struct TrackEffect
+{
+    looper::ProjectEffect config;
+    std::unique_ptr<EffectSlot> slot;
+};
+
 class Track final : public juce::Component
 {
 public:
@@ -105,7 +151,12 @@ public:
             addAndMakeVisible(*control);
 
         mute.setClickingTogglesState(true);
-        mute.onClick = [this] { muted.store(mute.getToggleState()); };
+        mute.onClick = [this]
+        {
+            const auto isMuted = mute.getToggleState();
+            muted.store(isMuted);
+            mute.setActionLabel(isMuted ? "Unmute" : "Mute");
+        };
         mute.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff896136));
         undoButton.onClick = [this] { requestUndo(); };
         undoButton.setTooltip("Cancel the active pass or remove the newest completed pass");
@@ -160,6 +211,12 @@ public:
         customName = name.trim();
         setup.setTooltip("Configure " + displayName());
         volumeFader.setTitle(displayName() + " volume");
+    }
+
+    void setIcon(TrackIcon next)
+    {
+        icon = std::move(next);
+        select.setIcon(icon.image);
     }
 
     float outputGain() const noexcept { return static_cast<float>(volume.load(std::memory_order_relaxed)) / 100.0f; }
@@ -265,35 +322,35 @@ public:
         inputId.store(config.input);
         muted.store(config.muted);
         mute.setToggleState(config.muted, juce::dontSendNotification);
-        savedEffect = config.effect;
+        mute.setActionLabel(config.muted ? "Unmute" : "Mute");
         midiInput = config.midiInput;
         rename(config.name);
         volume.store(config.volume);
         volumeFader.setValue(config.volume, juce::dontSendNotification);
+        setIcon(config.icon);
     }
 
     looper::ProjectTrack configuration() const
     {
-        looper::ProjectTrack config { inputId.load(), muted.load(), savedEffect, midiInput,
-                                      customName, volume.load() };
-        if (auto* plugin = effect.get())
+        looper::ProjectTrack config { inputId.load(), muted.load(), {}, midiInput,
+                                      customName, volume.load(), icon };
+        for (const auto& effect : effects)
         {
-            config.effect.emplace();
-            plugin->fillInPluginDescription(config.effect->plugin);
-            plugin->getStateInformation(config.effect->state);
+            auto& saved = config.effects.emplace_back(effect.config);
+            if (effect.slot != nullptr)
+                effect.slot->get()->getStateInformation(saved.state);
         }
         return config;
     }
 
     looper::LoopEngine engine;
-    EffectSlot effect;
+    std::vector<TrackEffect> effects;
     std::atomic<bool> muted { false };
     std::atomic<int> inputId { 1 };
     std::atomic<std::uint64_t> baseBeats { 0 }, activeRange { 0 };
     std::array<std::atomic<std::uint64_t>, looper::maxUndoDepth> completedRanges {};
-    int effectId = 1;
-    std::optional<looper::ProjectEffect> savedEffect;
-    juce::TextButton select;
+    TrackSelectButton select;
+    TrackIcon icon;
     juce::TextButton setup { "Setup" };
     MidiSetup::TrackInput midiInput;
 
@@ -309,7 +366,8 @@ private:
     std::atomic<int> volume { 100 };
     VolumeFaderLook volumeFaderLook;
     juce::Slider volumeFader;
-    juce::TextButton mute { "Mute" }, undoButton { "Undo" };
+    PerformanceButton mute { PerformanceButton::Icon::speaker, "Mute" };
+    juce::TextButton undoButton { "Undo" };
 };
 
 class PerformanceView final : public juce::Component,
@@ -334,6 +392,7 @@ public:
             track.setup.onClick = [this, index]
             {
                 effectTrack = index;
+                effectIndex = 0;
                 showPanel(Panel::effects);
             };
         }
@@ -346,10 +405,12 @@ public:
                  &barsLabel, &countLabel, &tempoBox, &meterBox, &barsBox, &countBox, &gridStatus,
                  &undoDepthLabel, &undoDepthBox })
             setupContent.addChildComponent(*control);
-        for (auto* control : std::array<juce::Component*, 11> {
+        for (auto* control : std::array<juce::Component*, 21> {
                  &trackDoneButton, &trackPicker, &trackPickerLabel,
                  &trackAudioBox, &trackAudioLabel,
-                 &effectTitle, &effectBox, &editorButton, &effectStatus, &trackNameBox, &trackNameLabel })
+                 &effectTitle, &effectBox, &chainBox, &addEffectButton, &removeEffectButton,
+                 &moveEffectUpButton, &moveEffectDownButton, &editorButton, &effectStatus, &trackNameBox, &trackNameLabel,
+                 &trackIconLabel, &trackIconPreview, &openIconButton, &clearIconButton, &trackIconStatus })
             trackSetupContent.addChildComponent(*control);
         for (auto* control : clickSettings())
             setupContent.addChildComponent(*control);
@@ -404,14 +465,31 @@ public:
         {
             const auto enabled = clickButton.getToggleState();
             playbackClick.store(enabled);
-            clickButton.setButtonText(enabled ? "Click on" : "Click off");
+            clickButton.setActionLabel(enabled ? "Turn off metronome" : "Turn on metronome");
         };
         effectBox.setTextWhenNothingSelected("Scanning for VST3 effects...");
         effectBox.setEnabled(false);
-        effectBox.onChange = [this] { selectEffect(); };
+        effectBox.onChange = [this] { refreshEffectButtons(); };
+        chainBox.onChange = [this]
+        {
+            editorWindow.reset();
+            effectIndex = chainBox.getSelectedId() - 1;
+            refreshEffectButtons();
+        };
+        addEffectButton.onClick = [this] { addEffect(); };
+        removeEffectButton.onClick = [this] { changeEffect(0); };
+        moveEffectUpButton.onClick = [this] { changeEffect(-1); };
+        moveEffectDownButton.onClick = [this] { changeEffect(1); };
         editorButton.onClick = [this] { openEffectEditor(); };
         trackPickerLabel.setText("Track", juce::dontSendNotification);
         trackNameLabel.setText("Track name", juce::dontSendNotification);
+        trackIconLabel.setText("Icon", juce::dontSendNotification);
+        openIconButton.onClick = [this] { chooseTrackIcon(); };
+        clearIconButton.onClick = [this]
+        {
+            trackAt(effectTrack).setIcon({});
+            refreshTrackIcon();
+        };
         trackNameBox.setInputRestrictions(60);
         trackNameBox.setSelectAllWhenFocused(true);
         trackNameBox.setJustification(juce::Justification::centredLeft);
@@ -428,7 +506,9 @@ public:
             if (const auto id = trackPicker.getSelectedId(); id > 0 && id <= trackCount)
             {
                 editorWindow.reset();
+                editorWindow.reset();
                 effectTrack = id - 1;
+                effectIndex = 0;
                 refreshEffectPanel();
                 refreshTrackMidiPanel();
             }
@@ -437,6 +517,7 @@ public:
         trackAudioBox.addItem("ASIO 1+2", 1);
         trackAudioBox.addItem("ASIO 1", 2);
         trackAudioBox.addItem("ASIO 2", 3);
+        trackAudioBox.addItem("None", 4);
         trackAudioBox.onChange = [this]
         {
             if (const auto id = trackAudioBox.getSelectedId(); id > 0)
@@ -663,16 +744,26 @@ private:
             trackAudioLabel.setBounds(bounds(0.53f, 0.19f, 0.16f, 0.10f));
             trackAudioBox.setBounds(bounds(0.70f, 0.19f, 0.26f, 0.10f));
             trackNameLabel.setBounds(bounds(0.04f, 0.33f, 0.13f, 0.10f));
-            trackNameBox.setBounds(bounds(0.18f, 0.33f, 0.78f, 0.10f));
-            effectTitle.setBounds(bounds(0.04f, 0.47f, 0.13f, 0.10f));
-            effectBox.setBounds(bounds(0.18f, 0.47f, 0.52f, 0.10f));
-            editorButton.setBounds(bounds(0.72f, 0.47f, 0.24f, 0.10f));
-            effectStatus.setBounds(bounds(0.18f, 0.58f, 0.78f, 0.08f));
-            trackMidiLabel.setBounds(bounds(0.04f, 0.68f, 0.13f, 0.10f));
-            trackMidiBox.setBounds(bounds(0.18f, 0.68f, 0.32f, 0.10f));
-            trackChannelLabel.setBounds(bounds(0.53f, 0.68f, 0.16f, 0.10f));
-            trackChannelBox.setBounds(bounds(0.70f, 0.68f, 0.26f, 0.10f));
-            trackMidiStatus.setBounds(bounds(0.04f, 0.81f, 0.92f, 0.11f));
+            trackNameBox.setBounds(bounds(0.18f, 0.33f, 0.32f, 0.10f));
+            trackIconLabel.setBounds(bounds(0.53f, 0.33f, 0.07f, 0.10f));
+            trackIconPreview.setBounds(bounds(0.60f, 0.345f, 0.07f, 0.07f));
+            openIconButton.setBounds(bounds(0.68f, 0.33f, 0.17f, 0.10f));
+            clearIconButton.setBounds(bounds(0.87f, 0.33f, 0.09f, 0.10f));
+            trackIconStatus.setBounds(bounds(0.53f, 0.434f, 0.43f, 0.037f));
+            effectTitle.setBounds(bounds(0.04f, 0.61f, 0.13f, 0.08f));
+            chainBox.setBounds(bounds(0.18f, 0.61f, 0.32f, 0.08f));
+            moveEffectUpButton.setBounds(bounds(0.52f, 0.61f, 0.09f, 0.08f));
+            moveEffectDownButton.setBounds(bounds(0.62f, 0.61f, 0.09f, 0.08f));
+            removeEffectButton.setBounds(bounds(0.72f, 0.61f, 0.11f, 0.08f));
+            editorButton.setBounds(bounds(0.84f, 0.61f, 0.12f, 0.08f));
+            effectBox.setBounds(bounds(0.18f, 0.72f, 0.65f, 0.08f));
+            addEffectButton.setBounds(bounds(0.84f, 0.72f, 0.12f, 0.08f));
+            effectStatus.setBounds(bounds(0.18f, 0.83f, 0.78f, 0.12f));
+            trackMidiLabel.setBounds(bounds(0.04f, 0.47f, 0.13f, 0.08f));
+            trackMidiBox.setBounds(bounds(0.18f, 0.47f, 0.32f, 0.08f));
+            trackChannelLabel.setBounds(bounds(0.53f, 0.47f, 0.16f, 0.08f));
+            trackChannelBox.setBounds(bounds(0.70f, 0.47f, 0.26f, 0.08f));
+            trackMidiStatus.setBounds(bounds(0.18f, 0.55f, 0.78f, 0.05f));
             return;
         }
         audioButton.setBounds(bounds(0.04f, 0.035f, 0.17f, 0.10f));
@@ -752,7 +843,7 @@ private:
         trackChannelBox.setSelectedId(route.channel + 1, juce::dontSendNotification);
         trackMidiStatus.setText(route.device.isNotEmpty() && !midiSetup.isInputOpen(route.device)
             ? "Could not open the track MIDI input. Check the connection and reopen this panel."
-            : "Track MIDI goes to its VST3 effect alongside the ASIO input.", juce::dontSendNotification);
+            : "Track MIDI and audio are routed through the FX chain.", juce::dontSendNotification);
     }
 
     void selectTrack(int index)
@@ -832,10 +923,12 @@ private:
             trackAt(index).setVisible(index < trackCount);
             trackAt(index).setEnabled(live);
         }
-        for (auto* control : std::array<juce::Component*, 10> {
+        for (auto* control : std::array<juce::Component*, 20> {
                  &trackPicker, &trackPickerLabel, &trackAudioBox, &trackAudioLabel,
-                 &effectTitle, &effectBox, &editorButton, &effectStatus,
-                 &trackNameBox, &trackNameLabel })
+                 &effectTitle, &effectBox, &chainBox, &addEffectButton, &removeEffectButton,
+                 &moveEffectUpButton, &moveEffectDownButton, &editorButton, &effectStatus,
+                 &trackNameBox, &trackNameLabel, &trackIconLabel, &trackIconPreview,
+                 &openIconButton, &clearIconButton, &trackIconStatus })
             control->setVisible(panel == Panel::effects);
         for (auto* control : trackMidiControls())
             control->setVisible(panel == Panel::effects);
@@ -973,39 +1066,40 @@ private:
     void applyProject(looper::ProjectConfig config, const juce::File& file)
     {
         juce::StringArray warnings;
-        std::array<std::unique_ptr<juce::AudioPluginInstance>, maxTracks> plugins;
+        std::array<std::vector<TrackEffect>, maxTracks> chains;
         const auto rate = config.audio.setup.sampleRate > 0 ? config.audio.setup.sampleRate : 48000.0;
         const auto size = config.audio.setup.bufferSize > 0 ? config.audio.setup.bufferSize : 512;
         for (std::size_t index = 0; index < config.tracks.size(); ++index)
         {
-            auto& effect = config.tracks[index].effect;
-            if (!effect)
-                continue;
-            juce::String error;
-            try
+            for (auto& saved : config.tracks[index].effects)
             {
-                const auto found = std::find_if(scannedEffects.begin(), scannedEffects.end(), [&effect](const auto& plugin)
+                std::unique_ptr<EffectSlot> slot;
+                juce::String error;
+                try
                 {
-                    return plugin.isDuplicateOf(effect->plugin)
-                        || (plugin.uniqueId == effect->plugin.uniqueId && plugin.name == effect->plugin.name
-                            && plugin.manufacturerName == effect->plugin.manufacturerName);
-                });
-                if (found != scannedEffects.end())
-                {
-                    auto plugin = EffectSlot::load(*found, rate, size, error);
-                    if (plugin != nullptr)
+                    const auto found = std::find_if(scannedEffects.begin(), scannedEffects.end(), [&saved](const auto& plugin)
                     {
-                        if (effect->state.getSize() > 0)
-                            plugin->setStateInformation(effect->state.getData(), static_cast<int>(effect->state.getSize()));
-                        effect->plugin = *found;
-                        plugins[index] = std::move(plugin);
+                        return plugin.isDuplicateOf(saved.plugin)
+                            || (plugin.uniqueId == saved.plugin.uniqueId && plugin.name == saved.plugin.name
+                                && plugin.manufacturerName == saved.plugin.manufacturerName);
+                    });
+                    if (found != scannedEffects.end())
+                    {
+                        if (auto plugin = EffectSlot::load(*found, rate, size, error))
+                        {
+                            if (saved.state.getSize() > 0)
+                                plugin->setStateInformation(saved.state.getData(), static_cast<int>(saved.state.getSize()));
+                            saved.plugin = *found;
+                            slot = std::make_unique<EffectSlot>(std::move(plugin));
+                        }
                     }
                 }
+                catch (...) {}
+                if (slot == nullptr)
+                    warnings.add("Track " + juce::String(static_cast<int>(index) + 1) + ": "
+                                 + saved.plugin.name + " could not be loaded.");
+                chains[index].push_back({ std::move(saved), std::move(slot) });
             }
-            catch (...) {}
-            if (plugins[index] == nullptr)
-                warnings.add("Track " + juce::String(static_cast<int>(index) + 1) + ": "
-                             + effect->plugin.name + " could not be loaded.");
         }
 
         editorWindow.reset();
@@ -1026,10 +1120,11 @@ private:
         trackCount = static_cast<int>(config.tracks.size());
         selectedTrack = config.selectedTrack;
         effectTrack = selectedTrack;
+        effectIndex = 0;
         for (int index = 0; index < maxTracks; ++index)
         {
             auto& track = trackAt(index);
-            track.effect.set(std::move(plugins[static_cast<std::size_t>(index)]));
+            track.effects = std::move(chains[static_cast<std::size_t>(index)]);
             track.configure(index < trackCount ? config.tracks[static_cast<std::size_t>(index)] : looper::ProjectTrack{});
             track.clearHistory();
             track.engine = looper::LoopEngine{};
@@ -1042,7 +1137,7 @@ private:
         clickSoundBox.setSelectedId(static_cast<int>(config.clickSound) + 1, juce::dontSendNotification);
         clickLevelBox.setValue(config.clickLevel * 100.0f, juce::dontSendNotification);
         clickButton.setToggleState(config.playbackClick, juce::dontSendNotification);
-        clickButton.setButtonText(config.playbackClick ? "Click on" : "Click off");
+        clickButton.setActionLabel(config.playbackClick ? "Turn off metronome" : "Turn on metronome");
         syncGridControls();
         midiSetup.setConfig(config.midi);
         updateTrackMidiRouting();
@@ -1082,71 +1177,143 @@ private:
     void refreshEffectPanel()
     {
         auto& track = trackAt(effectTrack);
-        effectTitle.setText("VST3 effect", juce::dontSendNotification);
+        effectTitle.setText("FX chain", juce::dontSendNotification);
         const auto trackName = track.displayName();
         trackNameBox.setText(trackName, false);
+        refreshTrackIcon();
         const auto input = track.inputId.load();
         trackAudioBox.setSelectedId(input, juce::dontSendNotification);
         trackAudioBox.setItemEnabled(3, secondInput.load() || input == 3);
-        effectBox.clear(juce::dontSendNotification);
-        track.effectId = 1;
-        if (pluginsListed)
+        chainBox.clear(juce::dontSendNotification);
+        chainBox.setTextWhenNothingSelected("Empty chain");
+        const auto count = static_cast<int>(track.effects.size());
+        for (int index = 0; index < count; ++index)
         {
-            effectBox.addItem("None", 1);
-            for (int index = 0; index < scannedEffects.size(); ++index)
-            {
-                const auto& description = scannedEffects.getReference(index);
-                effectBox.addItem(description.name, index + 2);
-                if (track.savedEffect && description.isDuplicateOf(track.savedEffect->plugin))
-                    track.effectId = index + 2;
-            }
-            if (track.savedEffect && track.effectId == 1)
-            {
-                track.effectId = scannedEffects.size() + 2;
-                effectBox.addItem(track.savedEffect->plugin.name, track.effectId);
-            }
+            const auto& effect = track.effects[static_cast<std::size_t>(index)];
+            chainBox.addItem(juce::String(index + 1) + ". " + effect.config.plugin.name
+                             + (effect.slot == nullptr ? " (unavailable)" : ""), index + 1);
         }
-        effectBox.setSelectedId(pluginsListed ? track.effectId : 0, juce::dontSendNotification);
-        editorButton.setEnabled(track.effect.get() != nullptr && track.effect.get()->hasEditor());
-        juce::String message;
-        if (track.savedEffect && track.effect.get() == nullptr)
-            message = "The saved effect is unavailable.";
-        else if (pluginsListed && scannedEffects.isEmpty() && !track.savedEffect)
-            message = scanFailed ? "The VST3 scan failed." : "No VST3 effects found.";
-        effectStatus.setText(message, juce::dontSendNotification);
+        effectIndex = count > 0 ? juce::jlimit(0, count - 1, effectIndex) : -1;
+        chainBox.setSelectedId(effectIndex + 1, juce::dontSendNotification);
+        refreshEffectButtons();
+        effectStatus.setText(pluginsListed && scannedEffects.isEmpty()
+            ? (scanFailed ? "The VST3 scan failed." : "No VST3 plugins found.")
+            : "", juce::dontSendNotification);
     }
 
-    void selectEffect()
+    juce::AudioPluginInstance* selectedPlugin() const
     {
-        auto& track = trackAt(effectTrack);
-        const auto selectedId = effectBox.getSelectedId();
-        if (selectedId == track.effectId || selectedId < 1)
+        const auto& chain = trackAt(effectTrack).effects;
+        if (effectIndex < 0 || effectIndex >= static_cast<int>(chain.size()))
+            return nullptr;
+        const auto& slot = chain[static_cast<std::size_t>(effectIndex)].slot;
+        return slot != nullptr ? slot->get() : nullptr;
+    }
+
+    void refreshEffectButtons()
+    {
+        const auto count = static_cast<int>(trackAt(effectTrack).effects.size());
+        const auto selected = effectIndex >= 0 && effectIndex < count;
+        moveEffectUpButton.setEnabled(selected && effectIndex > 0);
+        moveEffectDownButton.setEnabled(selected && effectIndex + 1 < count);
+        removeEffectButton.setEnabled(selected);
+        const auto* plugin = selectedPlugin();
+        editorButton.setEnabled(plugin != nullptr && plugin->hasEditor());
+        addEffectButton.setEnabled(pluginsListed && effectBox.getSelectedId() > 0);
+    }
+
+    void refreshTrackIcon()
+    {
+        const auto& icon = trackAt(effectTrack).icon.image;
+        trackIconPreview.setImage(icon, juce::RectanglePlacement::centred);
+        clearIconButton.setEnabled(icon.isValid());
+        trackIconStatus.setText({}, juce::dontSendNotification);
+    }
+
+    void chooseTrackIcon()
+    {
+        auto folder = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getSiblingFile("track-icons");
+        if (!folder.isDirectory())
+            folder = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+        const auto index = effectTrack;
+        chooser = std::make_unique<juce::FileChooser>("Open track icon PNG", folder, "*.png");
+        chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safe = juce::Component::SafePointer<PerformanceView>(this), index](const juce::FileChooser& dialog)
+            {
+                if (safe == nullptr || dialog.getResults().isEmpty())
+                    return;
+                const auto file = dialog.getResult();
+                juce::MemoryBlock bytes;
+                auto icon = file.getSize() <= static_cast<juce::int64>(TrackIcon::maxPngBytes)
+                    && file.loadFileAsData(bytes) ? TrackIcon::fromPng(std::move(bytes)) : TrackIcon{};
+                if (!icon.image.isValid())
+                {
+                    safe->trackIconStatus.setText("Choose a PNG up to 2048 x 2048 and 4 MB.",
+                                                  juce::dontSendNotification);
+                    return;
+                }
+                safe->trackAt(index).setIcon(std::move(icon));
+                safe->refreshTrackIcon();
+            });
+    }
+
+    void addEffect()
+    {
+        const auto id = effectBox.getSelectedId();
+        if (!pluginsListed || id < 1 || id > scannedEffects.size())
             return;
 
         juce::String error;
-        std::unique_ptr<juce::AudioPluginInstance> next;
-        if (selectedId > 1)
+        auto& chain = trackAt(effectTrack).effects;
+        TrackEffect next;
+        try
         {
             auto* device = devices.getCurrentAudioDevice();
             const auto rate = device != nullptr ? device->getCurrentSampleRate() : 48000.0;
             const auto size = device != nullptr ? device->getCurrentBufferSizeSamples() : 512;
-            try { next = EffectSlot::load(scannedEffects.getReference(selectedId - 2), rate, size, error); }
-            catch (...) { error = "The VST3 effect failed to load."; }
-            if (next == nullptr)
-            {
-                effectBox.setSelectedId(track.effectId, juce::dontSendNotification);
-                effectStatus.setText(error.isNotEmpty() ? error : "The VST3 effect failed to load.",
-                                     juce::dontSendNotification);
-                return;
-            }
+            next.config.plugin = scannedEffects.getReference(id - 1);
+            if (auto plugin = EffectSlot::load(next.config.plugin, rate, size, error))
+                next.slot = std::make_unique<EffectSlot>(std::move(plugin));
+        }
+        catch (...) { error = "The VST3 plugin failed to load."; }
+        if (next.slot == nullptr)
+        {
+            effectStatus.setText(error.isNotEmpty() ? error : "The VST3 plugin failed to load.",
+                                 juce::dontSendNotification);
+            return;
         }
 
         editorWindow.reset();
         devices.removeAudioCallback(this);
-        track.effect.set(std::move(next));
-        track.savedEffect.reset();
-        if (track.effect.get() != nullptr)
-            track.effect.get()->fillInPluginDescription(track.savedEffect.emplace().plugin);
+        try
+        {
+            chain.push_back(std::move(next));
+            effectIndex = static_cast<int>(chain.size()) - 1;
+        }
+        catch (...) { error = "The plugin could not be added to the chain."; }
+        devices.addAudioCallback(this);
+        refreshEffectPanel();
+        if (error.isNotEmpty())
+            effectStatus.setText(error, juce::dontSendNotification);
+    }
+
+    void changeEffect(int direction)
+    {
+        auto& chain = trackAt(effectTrack).effects;
+        const auto count = static_cast<int>(chain.size());
+        const auto next = effectIndex + direction;
+        if (effectIndex < 0 || effectIndex >= count || next < 0 || next >= count)
+            return;
+
+        editorWindow.reset();
+        devices.removeAudioCallback(this);
+        if (direction == 0)
+            chain.erase(chain.begin() + effectIndex);
+        else
+        {
+            std::swap(chain[static_cast<std::size_t>(effectIndex)], chain[static_cast<std::size_t>(next)]);
+            effectIndex = next;
+        }
         devices.addAudioCallback(this);
         refreshEffectPanel();
     }
@@ -1155,7 +1322,7 @@ private:
     {
         if (editorWindow == nullptr)
         {
-            auto* plugin = trackAt(effectTrack).effect.get();
+            auto* plugin = selectedPlugin();
             if (plugin != nullptr)
                 if (auto* editor = plugin->createEditorIfNeeded())
                     editorWindow = std::make_unique<EffectWindow>(plugin->getName(), editor);
@@ -1230,7 +1397,9 @@ private:
             master.setSize(2, blockSize);
             trackMidi.ensureSize(4096);
             for (int index = 0; index < trackCount; ++index)
-                trackAt(index).effect.prepare(sampleRate, blockSize);
+                for (auto& effect : trackAt(index).effects)
+                    if (effect.slot != nullptr)
+                        effect.slot->prepare(sampleRate, blockSize);
             state.store(AudioState::ready);
         }
         catch (...)
@@ -1244,7 +1413,9 @@ private:
         stopRecording();
         countBeat.store(0);
         for (int index = 0; index < trackCount; ++index)
-            trackAt(index).effect.release();
+            for (auto& effect : trackAt(index).effects)
+                if (effect.slot != nullptr)
+                    effect.slot->release();
         auto previous = AudioState::ready;
         state.compare_exchange_strong(previous, AudioState::disconnected);
     }
@@ -1315,18 +1486,26 @@ private:
                 auto& track = trackAt(index);
                 auto& block = blocks[static_cast<std::size_t>(index)];
                 const auto input = track.inputId.load();
-                block.left = source[input == 3 ? 1 : 0];
+                block.left = input == 4 ? nullptr : source[input == 3 ? 1 : 0];
                 block.right = input == 1 ? source[1] : nullptr;
                 const auto armed = track.consumeCommands(stopped);
-                block.recording = block.left != nullptr && armed;
-                block.monitor = block.left != nullptr && index == monitoredTrack;
+                const auto monitoring = index == monitoredTrack;
                 midiSetup.collectTrackMidi(index, trackMidi);
-                if ((block.recording || block.monitor || !trackMidi.isEmpty())
-                    && !track.effect.process(block.left, block.right, frames, trackMidi))
+                if (armed || monitoring || !trackMidi.isEmpty())
                 {
-                    effectsOk = false;
-                    break;
+                    for (auto& effect : track.effects)
+                    {
+                        if (effect.slot != nullptr && !effect.slot->process(block.left, block.right, frames, trackMidi))
+                        {
+                            effectsOk = false;
+                            break;
+                        }
+                    }
                 }
+                if (!effectsOk)
+                    break;
+                block.recording = block.left != nullptr && armed;
+                block.monitor = block.left != nullptr && monitoring;
                 anyRecording |= block.recording;
             }
         }
@@ -1334,6 +1513,9 @@ private:
         if (!effectsOk)
         {
             state.store(AudioState::effectError);
+            transport.stop();
+            transportRunning.store(false);
+            metronome.cancelCountIn();
             stopRecording();
             countBeat.store(0);
             clearOutputs(outputs, outputCount, frames);
@@ -1416,7 +1598,10 @@ private:
         {
             scanner.join();
             pluginsListed = true;
-            effectBox.setEnabled(true);
+            for (int index = 0; index < scannedEffects.size(); ++index)
+                effectBox.addItem(scannedEffects.getReference(index).name, index + 1);
+            effectBox.setTextWhenNothingSelected("Choose a VST3 plugin");
+            effectBox.setEnabled(!scannedEffects.isEmpty());
             openProjectButton.setEnabled(true);
             refreshEffectPanel();
         }
@@ -1453,7 +1638,9 @@ private:
         status.setText(message, juce::dontSendNotification);
         const auto locked = gridLocked.load();
         transportButton.setEnabled(panel == Panel::live && ready && (locked || beat != 0));
-        transportButton.setButtonText(transportRunning.load() || beat != 0 ? "Stop" : "Play");
+        const auto playing = transportRunning.load() || beat != 0;
+        transportButton.setIcon(playing ? PerformanceButton::Icon::stop : PerformanceButton::Icon::play);
+        transportButton.setActionLabel(playing ? "Stop" : "Play");
         preCountBox.setEnabled(!locked);
         for (auto* control : std::array<juce::Component*, 5> {
                  &tempoBox, &meterBox, &barsBox, &countBox, &undoDepthBox })
@@ -1471,8 +1658,8 @@ private:
         const auto recording = track.isRecording();
         recordButton.setEnabled(panel == Panel::live && canRecord(track));
         recordButton.setToggleState(recording, juce::dontSendNotification);
-        recordButton.setButtonText(juce::String(recording ? (beat != 0 ? "Cancel T" : "End take T") : "Record T")
-                                 + juce::String(selectedTrack + 1));
+        recordButton.setActionLabel(juce::String(recording ? (beat != 0 ? "Cancel T" : "End take T") : "Record T")
+                                    + juce::String(selectedTrack + 1));
         repaint();
     }
 
@@ -1503,16 +1690,22 @@ private:
     std::unique_ptr<SetupWindow> setupWindow, trackSetupWindow;
     juce::TextButton settingsButton { "Setup" }, gridButton { "Grid" }, doneButton { "Done" };
     juce::TextButton audioButton { "Audio device" }, trackDoneButton { "Done" };
-    juce::TextButton transportButton { "Play" };
-    juce::TextButton clickButton { "Click off" };
-    juce::TextButton recordButton { "Record T1" }, midiButton { "Pedal MIDI Learn" };
+    PerformanceButton transportButton { PerformanceButton::Icon::play, "Play" };
+    PerformanceButton clickButton { PerformanceButton::Icon::metronome, "Turn on metronome" };
+    PerformanceButton recordButton { PerformanceButton::Icon::record, "Record T1" };
+    juce::TextButton midiButton { "Pedal MIDI Learn" };
     juce::TextButton editorButton { "Open editor" };
-    juce::ComboBox effectBox, meterBox, barsBox, countBox, undoDepthBox;
+    juce::TextButton addEffectButton { "Add" }, removeEffectButton { "Remove" },
+        moveEffectUpButton { "Up" }, moveEffectDownButton { "Down" };
+    juce::ComboBox chainBox, effectBox, meterBox, barsBox, countBox, undoDepthBox;
     juce::Label undoDepthLabel;
     juce::ComboBox trackMidiBox, trackChannelBox;
     juce::ComboBox trackPicker, trackAudioBox;
     juce::Label trackPickerLabel, trackAudioLabel, trackNameLabel;
     juce::TextEditor trackNameBox;
+    juce::Label trackIconLabel, trackIconStatus;
+    juce::ImageComponent trackIconPreview;
+    juce::TextButton openIconButton { "Open PNG..." }, clearIconButton { "Clear" };
     juce::Label trackMidiLabel, trackChannelLabel, trackMidiStatus;
     juce::Array<juce::MidiDeviceInfo> trackMidiDevices;
     juce::Slider tempoBox;
@@ -1526,7 +1719,7 @@ private:
     std::thread scanner;
     bool scanFailed = false;
     bool pluginsListed = false;
-    int effectTrack = 0;
+    int effectTrack = 0, effectIndex = -1;
     Panel panel = Panel::live;
     juce::File projectFile;
     std::optional<looper::ProjectAudio> unavailableAudio;
