@@ -135,7 +135,7 @@ juce::Result ProjectConfig::save(const juce::File& file) const
             effects.add(effectToJson(effect));
         auto entry = object({ { "input", track.input },
                               { "mute", track.muted }, { "effects", effects },
-                              { "name", track.name }, { "volume", track.volume },
+                              { "name", track.name }, { "volume", track.volume }, { "pan", track.pan },
                               { "midiInput", object({ { "device", track.midiInput.device },
                                                       { "channel", track.midiInput.channel } }) } });
         if (!track.icon.png.isEmpty())
@@ -162,6 +162,7 @@ juce::Result ProjectConfig::save(const juce::File& file) const
                             { "inputChannels", device.inputChannels.toString(2) },
                             { "outputChannels", device.outputChannels.toString(2) } }) },
         { "midi", object({ { "device", midi.device }, { "mappings", juce::var(midiMappings.release()) } }) },
+        { "master", object({ { "volume", masterVolume }, { "mute", masterMuted } }) },
         { "metronome", object({ { "preCountBars", preCountBars }, { "sound", static_cast<int>(clickSound) },
                                 { "level", static_cast<double>(clickLevel) }, { "playback", playbackClick } }) }
     });
@@ -263,6 +264,9 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
         if (!text(name, track.name) || track.name.length() > 60
             || !integer(volume, 0, 200, track.volume))
             return juce::Result::fail("The project has an invalid track name or volume.");
+        const auto pan = entry["pan"];
+        if (!pan.isVoid() && !integer(pan, -100, 100, track.pan))
+            return juce::Result::fail("The project has an invalid track pan position.");
         const auto icon = entry["iconPngBase64"];
         if (!icon.isVoid())
         {
@@ -309,6 +313,11 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
             return juce::Result::fail("The project has an invalid MIDI mapping.");
         next.midi.mapping.assign(static_cast<PedalAction>(index), static_cast<std::uint32_t>(binding));
     }
+
+    const auto master = document["master"];
+    if (!master.isVoid()
+        && (!integer(master["volume"], 0, 200, next.masterVolume) || !boolean(master["mute"], next.masterMuted)))
+        return juce::Result::fail("The project has invalid master settings.");
 
     const auto click = document["metronome"];
     int sound = 0;

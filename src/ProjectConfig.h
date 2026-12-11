@@ -42,6 +42,7 @@ struct ProjectTrack
     int volume = 100;
     TrackIcon icon;
     std::vector<StereoFrame> loopAudio {};
+    int pan = 0;
 };
 
 struct ProjectAudio
@@ -63,6 +64,8 @@ struct ProjectConfig
     ClickSound clickSound = ClickSound::tone;
     float clickLevel = 0.35f;
     bool playbackClick = false;
+    int masterVolume = 100;
+    bool masterMuted = false;
 
     juce::Result save(const juce::File&) const;
     static juce::Result read(const juce::File&, ProjectConfig&);

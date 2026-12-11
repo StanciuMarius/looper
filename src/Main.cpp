@@ -78,8 +78,8 @@ private:
 class GridStepper final : public juce::Component
 {
 public:
-    GridStepper(const juce::String& name, const juce::String& units, int minimum, int maximum)
-        : suffix(units), limits(minimum, maximum + 1), value(minimum)
+    GridStepper(const juce::String& name, const juce::String& units, int minimum, int maximum, int stepSize = 1)
+        : suffix(units), limits(minimum, maximum + 1), step(stepSize), value(minimum)
     {
         decrease.setTitle("Decrease " + name);
         increase.setTitle("Increase " + name);
@@ -90,8 +90,8 @@ public:
         addAndMakeVisible(decrease);
         addAndMakeVisible(display);
         addAndMakeVisible(increase);
-        decrease.onClick = [this] { editValue(value - 1); };
-        increase.onClick = [this] { editValue(value + 1); };
+        decrease.onClick = [this] { editValue(value - step); };
+        increase.onClick = [this] { editValue(value + step); };
         display.onTextChange = [this]
         {
             const auto digits = display.getText().upToFirstOccurrenceOf(suffix, false, false).trim();
@@ -133,48 +133,10 @@ private:
 
     const juce::String suffix;
     const juce::Range<int> limits;
+    const int step;
     int value;
     juce::TextButton decrease { juce::String::charToString(0x2212) }, increase { "+" };
     juce::Label display;
-};
-
-class TrackSelectButton final : public juce::TextButton
-{
-public:
-    void setIcon(juce::Image next)
-    {
-        icon = std::move(next);
-        repaint();
-    }
-
-    void paintButton(juce::Graphics& graphics, bool highlighted, bool down) override
-    {
-        if (!icon.isValid())
-        {
-            TextButton::paintButton(graphics, highlighted, down);
-            return;
-        }
-
-        auto& appearance = getLookAndFeel();
-        const auto selected = getToggleState();
-        appearance.drawButtonBackground(graphics, *this,
-            findColour(selected ? buttonOnColourId : buttonColourId), highlighted, down);
-        auto area = getLocalBounds().reduced(7, 3);
-        const auto iconSize = juce::jmin(42, area.getHeight(), area.getWidth() / 3);
-        const auto iconArea = area.removeFromLeft(iconSize).withSizeKeepingCentre(iconSize, iconSize);
-        graphics.setOpacity(isEnabled() ? 1.0f : 0.55f);
-        graphics.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
-        graphics.drawImageWithin(icon, iconArea.getX(), iconArea.getY(), iconArea.getWidth(), iconArea.getHeight(),
-                                 juce::RectanglePlacement::centred);
-        area.removeFromLeft(6);
-        graphics.setFont(appearance.getTextButtonFont(*this, getHeight()));
-        graphics.setColour(findColour(selected ? textColourOnId : textColourOffId)
-                           .withMultipliedAlpha(isEnabled() ? 1.0f : 0.55f));
-        graphics.drawFittedText(getButtonText(), area, juce::Justification::centredLeft, 2);
-    }
-
-private:
-    juce::Image icon;
 };
 
 struct TrackEffect
@@ -188,9 +150,9 @@ class Track final : public juce::Component
 public:
     explicit Track(int number) : defaultName("Track " + juce::String(number))
     {
-        select.setButtonText(defaultName);
-        select.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff345c63));
-        for (auto* control : std::array<juce::Component*, 4> { &select, &mute, &undoButton, &setup })
+        setTitle(defaultName);
+        setWantsKeyboardFocus(true);
+        for (auto* control : std::array<juce::Component*, 4> { &mute, &panButton, &undoButton, &setup })
             addAndMakeVisible(*control);
 
         mute.setClickingTogglesState(true);
@@ -207,30 +169,82 @@ public:
         setup.setTooltip("Configure " + defaultName);
         mute.onLevelDrag = [this](float level) { setVolume(juce::roundToInt(level * 200.0f)); };
         setVolume(volume.load());
+        panButton.onLevelDrag = [this](float level) { setPan(juce::roundToInt(level * 200.0f) - 100); };
+        setPan(pan.load());
         clearHistory();
+    }
+
+    void setRowBounds(juce::Rectangle<int> bounds, int controlWidth)
+    {
+        const auto controlsChanged = controlsWidth != controlWidth;
+        controlsWidth = controlWidth;
+        if (getBounds() != bounds)
+            setBounds(bounds);
+        else if (controlsChanged)
+            resized();
+    }
+
+    void paint(juce::Graphics& graphics) override
+    {
+        auto header = getLocalBounds().withWidth(controlsWidth).removeFromTop(headerHeight()).reduced(3, 1);
+        if (icon.image.isValid())
+        {
+            const auto size = juce::jmax(0, header.getHeight() - 3);
+            const auto iconBounds = header.removeFromLeft(size).withSizeKeepingCentre(size, size);
+            graphics.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+            graphics.drawImageWithin(icon.image, iconBounds.getX(), iconBounds.getY(), size, size,
+                                     juce::RectanglePlacement::centred);
+            header.removeFromLeft(6);
+        }
+
+        graphics.setFont(juce::FontOptions(juce::jlimit(11.0f, 16.0f, header.getHeight() * 0.63f), juce::Font::bold));
+        graphics.setColour(juce::Colour(armedDisplay ? 0xffffb3bd : 0xffe6f2f3));
+        const auto title = displayName() + (armedDisplay ? (countingDisplay ? "  |  Armed" : "  |  REC") : "");
+        graphics.drawFittedText(title, header, juce::Justification::centredLeft, 1);
     }
 
     void resized() override
     {
-        auto row = getLocalBounds();
-        row = row.withSizeKeepingCentre(row.getWidth(), juce::jmin(72, row.getHeight() * 86 / 100));
+        auto row = getLocalBounds().withWidth(controlsWidth);
+        row.removeFromTop(headerHeight() + 2);
+        row.removeFromBottom(5);
+        row = row.withSizeKeepingCentre(row.getWidth(), juce::jmin(72, row.getHeight()));
         const auto gap = juce::jmax(2, row.getWidth() / 50);
         const auto available = row.getWidth() - 3 * gap;
-        select.setBounds(row.removeFromLeft(available * 40 / 100));
+        mute.setBounds(row.removeFromLeft(available * 32 / 100));
         row.removeFromLeft(gap);
-        mute.setBounds(row.removeFromLeft(available * 28 / 100));
+        panButton.setBounds(row.removeFromLeft(available * 28 / 100));
         row.removeFromLeft(gap);
-        undoButton.setBounds(row.removeFromLeft(available * 16 / 100));
+        undoButton.setBounds(row.removeFromLeft(available * 20 / 100));
         row.removeFromLeft(gap);
         setup.setBounds(row);
     }
 
-    void update(bool selected, bool counting, bool streamReady)
+    void mouseDown(const juce::MouseEvent& event) override
     {
-        const auto name = displayName();
-        select.setToggleState(selected, juce::dontSendNotification);
+        if (event.mods.isLeftButtonDown() && onSelect)
+            onSelect();
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        if (onSelect && (key == juce::KeyPress::returnKey || key == juce::KeyPress::spaceKey))
+        {
+            onSelect();
+            return true;
+        }
+        return false;
+    }
+
+    void update(bool counting, bool streamReady)
+    {
         const auto armed = isRecording();
-        select.setButtonText(armed ? name + (counting ? "  |  Armed" : "  |  REC") : name);
+        if (armed != armedDisplay || (armed && counting != countingDisplay))
+        {
+            armedDisplay = armed;
+            countingDisplay = counting;
+            repaint(0, 0, controlsWidth, headerHeight());
+        }
         undoButton.setEnabled(streamReady && (armed || activeRange.load() != 0 || completedRanges[0].load() != 0));
     }
 
@@ -240,12 +254,14 @@ public:
     {
         customName = name.trim();
         setup.setTooltip("Configure " + displayName());
+        setTitle(displayName());
+        repaint(0, 0, controlsWidth, headerHeight());
     }
 
     void setIcon(TrackIcon next)
     {
         icon = std::move(next);
-        select.setIcon(icon.image);
+        repaint(0, 0, controlsWidth, headerHeight());
     }
 
     float outputGain() const noexcept { return static_cast<float>(volume.load(std::memory_order_relaxed)) / 100.0f; }
@@ -360,6 +376,7 @@ public:
         midiInput = config.midiInput;
         rename(config.name);
         setVolume(config.volume);
+        setPan(config.pan);
         setIcon(config.icon);
     }
 
@@ -367,6 +384,7 @@ public:
     {
         looper::ProjectTrack config { inputId.load(), muted.load(), {}, midiInput,
                                       customName, volume.load(), icon };
+        config.pan = pan.load();
         for (const auto& effect : effects)
         {
             auto& saved = config.effects.emplace_back(effect.config);
@@ -382,14 +400,19 @@ public:
     std::vector<TrackEffect> effects;
     std::atomic<bool> muted { false };
     std::atomic<int> inputId { 1 };
+    std::atomic<int> pan { 0 };
     std::atomic<std::uint64_t> baseBeats { 0 }, activeRange { 0 };
     std::array<std::atomic<std::uint64_t>, looper::maxUndoDepth> completedRanges {};
-    TrackSelectButton select;
+    std::function<void()> onSelect;
     TrackIcon icon;
     PerformanceButton setup { PerformanceButton::Icon::settings, "Track setup" };
     MidiSetup::TrackInput midiInput;
 
 private:
+    int headerHeight() const noexcept { return juce::jlimit(14, 32, getHeight() / 4); }
+
+    int controlsWidth = 0;
+    bool armedDisplay = false, countingDisplay = false;
     static constexpr unsigned recordBit = 1, cancelBit = 2, undoStep = 4;
     std::atomic<unsigned> commands { 0 };
     std::atomic<bool> waveRequested { false };
@@ -404,8 +427,15 @@ private:
         volume.store(percentage);
         mute.setLevel(static_cast<float>(percentage) / 200.0f);
     }
+    void setPan(int position)
+    {
+        pan.store(position, std::memory_order_relaxed);
+        panButton.setLevel((position + 100.0f) / 200.0f);
+    }
+
+    PerformanceButton panButton { PerformanceButton::Icon::pan, "Track pan" };
     PerformanceButton mute { PerformanceButton::Icon::speaker, "Mute" };
-    juce::TextButton undoButton { "Undo" };
+    PerformanceButton undoButton { PerformanceButton::Icon::undo, "Undo" };
 };
 
 class PerformanceView final : public juce::Component,
@@ -426,7 +456,7 @@ public:
             tracks[static_cast<std::size_t>(index)] = std::make_unique<Track>(index + 1);
             auto& track = trackAt(index);
             addChildComponent(track);
-            track.select.onClick = [this, index] { selectTrack(index); };
+            track.onSelect = [this, index] { selectTrack(index); };
             track.setup.onClick = [this, index]
             {
                 effectTrack = index;
@@ -435,9 +465,9 @@ public:
             };
         }
 
-        for (auto* control : std::array<juce::Component*, 11> {
+        for (auto* control : std::array<juce::Component*, 12> {
                  &status, &liveNotice, &liveSaveButton, &settingsButton, &transportButton, &clickButton, &recordButton,
-                 &tempoBox, &meterBox, &barsBox, &resetLoopsButton })
+                 &tempoBox, &meterBox, &barsBox, &resetLoopsButton, &masterButton })
             addAndMakeVisible(*control);
         for (auto* control : std::array<juce::Component*, 10> {
                  &doneButton, &gridButton, &audioButton, &projectButton, &midiButton,
@@ -503,6 +533,12 @@ public:
                 playRequested.store(true);
             }
         };
+        masterButton.setClickingTogglesState(true);
+        masterButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff896136));
+        masterButton.onClick = [this] { setMasterMute(masterButton.getToggleState()); };
+        masterButton.onLevelDrag = [this](float level) { setMasterVolume(juce::roundToInt(level * 200.0f)); };
+        setMasterVolume(masterVolume.load());
+
         clickButton.onContextMenu = [this] { showClickSoundMenu(); };
         clickButton.setClickingTogglesState(true);
         clickButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff345c63));
@@ -713,14 +749,9 @@ public:
                     track.drawWaveform(graphics, waveLane, lane, rangeBounds,
                         juce::Colour(muted ? 0xffadb9c2 : isActive ? 0xffffc1cb : 0xffb0e9e3));
                 }
-            if (row == selectedTrack)
-            {
-                graphics.setColour(juce::Colour(0xff68b9b6));
-                graphics.drawRect(juce::Rectangle<float>(timeline.getX() + 1, y + 2,
-                                  timeline.getWidth() - 2, rowHeight - 4), 2.0f);
-            }
-            graphics.setColour(juce::Colour(0xff15171c));
-            graphics.drawHorizontalLine(juce::roundToInt(y), area.getX(), timeline.getRight());
+            graphics.setColour(juce::Colour(row == selectedTrack ? 0xff202b31 : 0xff1b2027));
+            graphics.fillRect(juce::Rectangle<float>(area.getX() + 1.0f, y + 2.0f,
+                              trackControlsWidth() - 1.0f, rowHeight - 4.0f));
         }
 
         const bool labelBeats = beatWidth >= 31.0f;
@@ -745,6 +776,16 @@ public:
         const auto x = timeline.getX() + timeline.getWidth() * playheadFraction.load(std::memory_order_relaxed);
         graphics.setColour(juce::Colour(0xffa0f2eb));
         graphics.drawLine(x, timeline.getY(), x, timeline.getBottom(), 2.0f);
+
+        for (int row = 0; row < trackCount; ++row)
+        {
+            const auto y = area.getY() + rulerHeight + rowHeight * row;
+            const auto selected = row == selectedTrack;
+            graphics.setColour(juce::Colour(selected ? 0xff68b9b6 : 0xff46515d));
+            const auto outline = juce::Rectangle<float>(area.getX() + 1.0f, y + 2.0f,
+                                                        area.getWidth() - 2.0f, rowHeight - 4.0f);
+            graphics.drawRoundedRectangle(outline, 5.0f, selected ? 2.0f : 1.0f);
+        }
     }
 
     void resized() override
@@ -760,10 +801,11 @@ public:
 
         juce::FlexBox toolbar;
         const auto gap = width * 0.008f;
-        const std::array<std::pair<juce::Component*, float>, 9> controls {{
+        const std::array<std::pair<juce::Component*, float>, 10> controls {{
             { &tempoBox, 12.0f }, { &meterBox, 7.0f }, { &barsBox, 11.0f },
-            { &resetLoopsButton, 11.0f }, { &recordButton, 14.0f }, { &transportButton, 11.0f },
-            { &clickButton, 14.0f }, { &liveSaveButton, 10.0f }, { &settingsButton, 10.0f }
+            { &resetLoopsButton, 11.0f }, { &recordButton, 13.0f }, { &transportButton, 9.0f },
+            { &clickButton, 12.0f }, { &masterButton, 10.0f },
+            { &liveSaveButton, 7.0f }, { &settingsButton, 8.0f }
         }};
         for (std::size_t index = 0; index < controls.size(); ++index)
         {
@@ -778,8 +820,9 @@ public:
         const auto rowHeight = (area.getHeight() - rulerHeight) / trackCount;
         const auto controlsWidth = trackControlsWidth() - static_cast<float>(getWidth()) * 0.01f;
         for (int row = 0; row < trackCount; ++row)
-            trackAt(row).setBounds(juce::Rectangle<float>(area.getX(),
-                area.getY() + rulerHeight + rowHeight * row, controlsWidth, rowHeight).toNearestInt());
+            trackAt(row).setRowBounds(juce::Rectangle<float>(area.getX() + 6.0f,
+                area.getY() + rulerHeight + rowHeight * row, area.getWidth() - 12.0f, rowHeight).toNearestInt(),
+                juce::roundToInt(controlsWidth - 6.0f));
     }
 
 private:
@@ -952,6 +995,7 @@ private:
         const auto live = panel == Panel::live;
         const auto trackSetup = panel == Panel::effects;
         clickButton.setEnabled(live);
+        masterButton.setEnabled(live);
         const auto globalSetup = !live && !trackSetup;
         if (globalSetup && setupWindow == nullptr)
             setupWindow = std::make_unique<SetupWindow>("Looper Setup", setupContent,
@@ -1037,6 +1081,24 @@ private:
                 if (safe != nullptr && id > 0)
                     safe->setClickSound(static_cast<looper::ClickSound>(id - 1));
             });
+    }
+
+    void setMasterVolume(int percentage)
+    {
+        masterVolume.store(percentage);
+        masterButton.setLevel(static_cast<float>(percentage) / 200.0f);
+    }
+
+    void setMasterMute(bool muted)
+    {
+        masterMuted.store(muted);
+        masterButton.setToggleState(muted, juce::dontSendNotification);
+        masterButton.setActionLabel(muted ? "Unmute master" : "Mute master");
+    }
+
+    float masterGain() const noexcept
+    {
+        return masterMuted.load() ? 0.0f : static_cast<float>(masterVolume.load()) / 100.0f;
     }
 
     void setClickLevel(float level)
@@ -1149,6 +1211,8 @@ private:
         config.clickSound = clickSound.load();
         config.clickLevel = clickLevel.load();
         config.playbackClick = playbackClick.load();
+        config.masterVolume = masterVolume.load();
+        config.masterMuted = masterMuted.load();
         config.audio = unavailableAudio.value_or(looper::ProjectAudio {
             devices.getCurrentAudioDeviceType(), devices.getAudioDeviceSetup() });
         if (config.audio.type.isEmpty())
@@ -1434,6 +1498,8 @@ private:
         preCountBars.store(config.preCountBars);
         setClickSound(config.clickSound);
         setClickLevel(config.clickLevel);
+        setMasterVolume(config.masterVolume);
+        setMasterMute(config.masterMuted);
         playbackClick.store(config.playbackClick);
         preCountBox.setSelectedId(config.preCountBars + 1, juce::dontSendNotification);
         clickButton.setToggleState(config.playbackClick, juce::dontSendNotification);
@@ -1924,6 +1990,7 @@ private:
             }
             const auto blockSize = device->getCurrentBufferSizeSamples();
             master.setSize(2, blockSize);
+            previousMasterGain = masterGain();
             trackMidi.ensureSize(4096);
             for (int index = 0; index < trackCount; ++index)
                 for (auto& effect : trackAt(index).effects)
@@ -2073,15 +2140,16 @@ private:
             const auto& block = blocks[static_cast<std::size_t>(index)];
             const auto muted = track.muted.load();
             const auto gain = track.outputGain();
+            const auto pan = static_cast<float>(track.pan.load(std::memory_order_relaxed)) / 100.0f;
             if (count.frames != 0)
                 track.engine.mix(block.left, block.right, left, right, count.frames, position,
-                                 false, false, block.monitor, muted, gain);
+                                 false, false, block.monitor, muted, gain, pan);
             if (liveFrames != 0)
             {
                 track.engine.mix(block.left != nullptr ? block.left + count.frames : nullptr,
                                  block.right != nullptr ? block.right + count.frames : nullptr,
                                  left + count.frames, right + count.frames, liveFrames, position,
-                                 playing, block.recording, block.monitor, muted, gain);
+                                 playing, block.recording, block.monitor, muted, gain, pan);
             }
             track.publishHistory(track.engine.history());
             track.publishWaveform();
@@ -2097,6 +2165,9 @@ private:
         playheadFraction.store(static_cast<float>(transport.position()) / static_cast<float>(loopFrames),
                                std::memory_order_relaxed);
         streaming.store(true, std::memory_order_relaxed);
+        const auto gain = masterGain();
+        master.applyGainRamp(0, frames, previousMasterGain, gain);
+        previousMasterGain = gain;
         clearOutputs(outputs, outputCount, frames);
         for (std::size_t channel = 0; channel < destination.size(); ++channel)
             juce::FloatVectorOperations::clip(destination[channel], master.getReadPointer(static_cast<int>(channel)),
@@ -2187,7 +2258,7 @@ private:
         for (int index = 0; index < trackCount; ++index)
         {
             auto& track = trackAt(index);
-            track.update(index == selectedTrack, beat != 0, ready);
+            track.update(beat != 0, ready);
             if (panel == Panel::live)
                 track.requestWaveform();
         }
@@ -2229,6 +2300,10 @@ private:
     juce::TextButton gridButton { "Grid" }, doneButton { "Done" };
     juce::TextButton audioButton { "Audio device" }, trackDoneButton { "Done" };
     PerformanceButton transportButton { PerformanceButton::Icon::play, "Play" };
+    std::atomic<int> masterVolume { 100 };
+    std::atomic<bool> masterMuted { false };
+    float previousMasterGain = 1.0f;
+    PerformanceButton masterButton { PerformanceButton::Icon::speaker, "Mute master" };
     PerformanceButton clickButton { PerformanceButton::Icon::metronome, "Turn on metronome" };
     PerformanceButton recordButton { PerformanceButton::Icon::record, "Record T1" };
     juce::TextButton midiButton { "Pedal MIDI Learn" };
@@ -2249,7 +2324,7 @@ private:
     juce::TextButton openIconButton { "Open PNG..." }, clearIconButton { "Clear" };
     juce::Label trackMidiLabel, trackChannelLabel, trackMidiStatus;
     juce::Array<juce::MidiDeviceInfo> trackMidiDevices;
-    GridStepper tempoBox { "Tempo", " BPM", 40, 240 }, barsBox { "Loop length", " bars", 1, 8 };
+    GridStepper tempoBox { "Tempo", " BPM", 40, 240, 5 }, barsBox { "Loop length", " bars", 1, 8 };
     juce::ComboBox preCountBox, clickSoundBox;
     juce::Slider clickLevelBox;
     juce::Label preCountLabel, clickSoundLabel, clickLevelLabel;

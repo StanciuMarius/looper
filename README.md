@@ -31,9 +31,9 @@ The bundled guitar, keyboards, drums, saxophone, bass guitar, cello, and synth i
 1. Connect the interface before launching. Use **Setup → Audio device** to select a driver or change the channels. Enable one or two inputs and two outputs. A single input feeds both stereo channels.
 2. Use headphones at a low level. If your SSL has direct monitoring enabled, turn it down to hear the app's monitoring path clearly. Try a 128-sample buffer at 48 kHz if the driver offers it.
 3. Set the tempo, time signature, and loop length in the top left of the live view. Time signature and loop length lock after the first take begins. Stop playback to change BPM. Looper stretches the tracks and their undo history to the new tempo while preserving pitch. You can still increase the track count in **Setup → Grid** while keeping the existing loops. Use **Reset loops** in the live view to clear all takes and undo history, unlock the grid, and restore the first-take count-in. If you change the ASIO sample rate after recording, restore the original sample rate to play the stored loops.
-4. Use the cog next to a track to open **Track Setup**. Choose **ASIO 1+2**, **ASIO 1**, **ASIO 2**, or **None** as its audio input. These are the first and second enabled inputs. Close Track Setup and highlight a track to hear its live input, including its FX chain.
+4. Use the cog next to a track to open **Track Setup**. Choose **ASIO 1+2**, **ASIO 1**, **ASIO 2**, or **None** as its audio input. These are the first and second enabled inputs. Close Track Setup and tap a track’s name or timeline to select it and hear its live input, including its FX chain.
 5. Tap the single **Record** button in the top bar to record the highlighted track. Reselect the track and tap **End take** to keep its loop playing. Later takes enter at the moving playhead. Other tracks can keep recording while monitoring follows the highlight.
-6. Name each track in **Track Setup**. In the live view, drag across its speaker button to set playback and monitoring volume from **0%** to **200%**. The default **100%** is at the midpoint. Tap the speaker button to mute or unmute. The project saves track names and volume levels.
+6. Name each track in **Track Setup**. In the live view, drag across its speaker button to set playback and monitoring volume from **0%** to **200%**. The default **100%** is at the midpoint. Tap the speaker button to mute or unmute. Drag the **Pan** button in the live track row to balance playback and monitoring left or right. Double-click it to centre the track. Projects save track names, volume, and pan.
 7. Tap **Stop** to end active takes and rewind all loops. Tap **Play** to restart playback at bar one, or **Record** to start a new take there. The highlighted track still passes live input while playback is stopped.
 
 ## Metronome and count-in
@@ -41,6 +41,8 @@ The bundled guitar, keyboards, drums, saxophone, bass guitar, cello, and synth i
 The first **Record** starts a one-bar count-in by default. You can hear the highlighted track during the count, and armed tracks start writing on the next downbeat. Use **Stop** or cancel the armed tracks to cancel the count-in. Once the first take starts, later recordings enter at the current playhead without another count-in.
 
 In **Setup → Grid**, set the first-take count-in to **Off** or **1–4 bars**, and choose **Tone**, **Wood**, **Bright**, **Rimshot**, **Cowbell**, or **Digital** and set the click level up to **200%**. Tap the live metronome button to toggle playback clicks independently of the count-in, or drag horizontally across it to adjust the click level. Right-click the button to choose the click sound. The click accents each bar's downbeat and goes to the stereo master without being written into any track.
+
+The speaker button in the live toolbar controls the master output, including the metronome. Tap to mute or unmute and drag horizontally for **0–200%** volume. The master starts at **100%**, and its settings are saved with the project.
 
 ## Undo and staging lanes
 

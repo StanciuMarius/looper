@@ -206,6 +206,23 @@ void retimingPreservesFoldedAudioAndUndoHistory()
            "Undo should remove the retimed pass while keeping the folded audio");
 }
 
+void trackPanOnlyAffectsTheMix()
+{
+    looper::LoopEngine track;
+    track.prepare(4);
+    const std::array<float, 4> leftInput { 1, 1, 1, 1 }, rightInput { 2, 2, 2, 2 };
+    track.mix(leftInput.data(), rightInput.data(), nullptr, nullptr, 4, 0, true, true, true, false, 1.0f, -1.0f);
+    std::array<float, 4> left {}, right {};
+    track.mix(nullptr, nullptr, left.data(), right.data(), 4, 0, true, false, false, false, 1.0f, -1.0f);
+    expect(left == leftInput && right == std::array<float, 4> {}, "Left pan should silence the right output");
+
+    track.mix(nullptr, nullptr, nullptr, nullptr, 4, 0, false, false, false, false, 1.0f, 1.0f);
+    left.fill(0);
+    track.mix(nullptr, nullptr, left.data(), right.data(), 4, 0, true, false, false, false, 1.0f, 1.0f);
+    expect(left == std::array<float, 4> {} && right == rightInput,
+           "Right pan should reveal the original recorded right channel");
+}
+
 void undoRemovesRestoredAudio()
 {
     looper::LoopEngine track;
@@ -409,6 +426,7 @@ int main()
     stoppingRewindsAndKeepsTheTake();
     trackVolumeDoesNotChangeRecordedAudio();
     retimingPreservesFoldedAudioAndUndoHistory();
+    trackPanOnlyAffectsTheMix();
     undoRemovesRestoredAudio();
     undoCancelsOnlyTheCurrentPass();
     foldingPreservesAudioAndLimitsUndoDepth();

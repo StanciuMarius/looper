@@ -76,7 +76,7 @@ public:
     void mix(const float* inputLeft, const float* inputRight,
              float* outputLeft, float* outputRight, std::size_t frames, std::size_t position,
              bool playing, bool recording, bool monitor, bool muted,
-             float outputGain = 1.0f) noexcept;
+             float outputGain = 1.0f, float pan = 0.0f) noexcept;
 
 private:
     static constexpr int tileFrames = 128;
@@ -120,6 +120,6 @@ private:
     std::vector<float> basePeakTree;
     std::size_t peakLeafCount = 1, peakBinCount = 0;
     std::uint64_t peakRevision = 0;
-    float currentGain = 1.0f;
+    StereoFrame channelGain { 1.0f, 1.0f };
 };
 }

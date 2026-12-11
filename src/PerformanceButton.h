@@ -5,7 +5,7 @@
 class PerformanceButton final : public juce::TextButton
 {
 public:
-    enum class Icon { record, play, stop, speaker, metronome, save, settings };
+    enum class Icon { record, play, stop, speaker, metronome, save, settings, pan, undo };
 
     PerformanceButton(Icon glyph, const juce::String& label) : TextButton(label), icon(glyph)
     {
@@ -78,6 +78,14 @@ public:
         TextButton::mouseUp(event);
     }
 
+    void mouseDoubleClick(const juce::MouseEvent& event) override
+    {
+        if (icon == Icon::pan && isEnabled() && onLevelDrag && !event.mods.isPopupMenu())
+            onLevelDrag(0.5f);
+        else
+            TextButton::mouseDoubleClick(event);
+    }
+
     void paintButton(juce::Graphics& graphics, bool highlighted, bool down) override
     {
         const auto enabled = isEnabled();
@@ -86,14 +94,29 @@ public:
         const auto background = findColour(active && icon != Icon::metronome ? buttonOnColourId : buttonColourId);
         appearance.drawButtonBackground(graphics, *this, background, highlighted, down);
 
-        if (onLevelDrag && level > 0.0f)
+        if (onLevelDrag)
         {
-            const juce::Graphics::ScopedSaveState fill(graphics);
-            graphics.reduceClipRegion(getLocalBounds().withWidth(juce::roundToInt(getWidth() * level)));
-            const auto colour = icon == Icon::speaker
-                ? (active ? background.brighter(0.35f) : juce::Colour(0xff345c63))
-                : background.interpolatedWith(findColour(buttonOnColourId), active ? 1.0f : 0.45f);
-            appearance.drawButtonBackground(graphics, *this, colour, highlighted, down);
+            auto fillBounds = getLocalBounds();
+            const auto position = juce::roundToInt(getWidth() * level);
+            if (icon == Icon::pan)
+            {
+                const auto centre = fillBounds.getCentreX();
+                fillBounds.setLeft(juce::jmin(centre, position));
+                fillBounds.setRight(juce::jmax(centre, position));
+            }
+            else
+            {
+                fillBounds.setWidth(position);
+            }
+            if (!fillBounds.isEmpty())
+            {
+                const juce::Graphics::ScopedSaveState fill(graphics);
+                graphics.reduceClipRegion(fillBounds);
+                const auto colour = icon == Icon::metronome
+                    ? background.interpolatedWith(findColour(buttonOnColourId), active ? 1.0f : 0.45f)
+                    : (active ? background.brighter(0.35f) : juce::Colour(0xff345c63));
+                appearance.drawButtonBackground(graphics, *this, colour, highlighted, down);
+            }
         }
 
         const auto area = getLocalBounds().toFloat();
@@ -119,6 +142,30 @@ public:
                     graphics.setColour(juce::Colour(0xffff796f).withAlpha(enabled ? 1.0f : 0.38f));
                     graphics.fillEllipse(4.0f, 4.0f, 16.0f, 16.0f);
                 }
+                break;
+            case Icon::pan:
+                shape.startNewSubPath(7.5f, 7.5f);
+                shape.lineTo(3.0f, 12.0f);
+                shape.lineTo(7.5f, 16.5f);
+                shape.startNewSubPath(3.0f, 12.0f);
+                shape.lineTo(9.0f, 12.0f);
+                shape.startNewSubPath(16.5f, 7.5f);
+                shape.lineTo(21.0f, 12.0f);
+                shape.lineTo(16.5f, 16.5f);
+                shape.startNewSubPath(21.0f, 12.0f);
+                shape.lineTo(15.0f, 12.0f);
+                graphics.strokePath(shape, stroke);
+                graphics.fillEllipse(10.7f, 10.7f, 2.6f, 2.6f);
+                break;
+            case Icon::undo:
+                shape.startNewSubPath(8.5f, 4.5f);
+                shape.lineTo(3.5f, 9.5f);
+                shape.lineTo(8.5f, 14.5f);
+                shape.startNewSubPath(3.5f, 9.5f);
+                shape.lineTo(14.5f, 9.5f);
+                shape.cubicTo(22.0f, 9.5f, 22.0f, 19.5f, 14.5f, 19.5f);
+                shape.lineTo(12.0f, 19.5f);
+                graphics.strokePath(shape, stroke);
                 break;
             case Icon::play:
                 shape.addTriangle(6.0f, 3.3f, 6.0f, 20.7f, 21.0f, 12.0f);
@@ -211,6 +258,8 @@ private:
     {
         if (icon == Icon::metronome)
             setTooltip(label + " (drag for volume, right-click for sound)");
+        else if (icon == Icon::pan)
+            setTooltip(label + " (drag left or right, double-click to centre)");
         else if (icon == Icon::speaker)
             setTooltip(label + " (drag to adjust volume)");
         else

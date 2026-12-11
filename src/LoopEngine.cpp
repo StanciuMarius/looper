@@ -62,7 +62,7 @@ void LoopEngine::prepare(std::size_t loopFrames, float initialGain, int undoDept
         peakLeafCount *= 2;
     basePeakTree.assign(2 * peakLeafCount, 0.0f);
     ++peakRevision;
-    currentGain = initialGain;
+    channelGain = { initialGain, initialGain };
 }
 
 void LoopEngine::retire(int index, PassState state) noexcept
@@ -401,15 +401,19 @@ LoopEngine LoopEngine::retimed(std::size_t newLength, float gain, const LoopRend
 void LoopEngine::mix(const float* inputLeft, const float* inputRight,
                      float* outputLeft, float* outputRight, std::size_t frames,
                      std::size_t position, bool playing, bool recording, bool monitor,
-                     bool muted, float outputGain) noexcept
+                     bool muted, float outputGain, float pan) noexcept
 {
     if (frames == 0)
         return;
     if (!recording)
         finishTake();
     reclaimDeferredPage();
-    auto gain = currentGain;
-    const auto gainStep = (outputGain - currentGain) / static_cast<float>(frames);
+    const auto balance = std::clamp(pan, -1.0f, 1.0f);
+    const StereoFrame target { outputGain * (1.0f - std::max(balance, 0.0f)),
+                               outputGain * (1.0f + std::min(balance, 0.0f)) };
+    auto gain = channelGain;
+    const auto block = static_cast<float>(frames);
+    const StereoFrame gainStep { (target.left - gain.left) / block, (target.right - gain.right) / block };
     for (std::size_t i = 0; i < frames; ++i)
     {
         const auto left = inputLeft ? inputLeft[i] : 0.0f;
@@ -430,11 +434,12 @@ void LoopEngine::mix(const float* inputLeft, const float* inputRight,
 
         const auto live = monitor ? input : StereoFrame{};
         if (!muted && outputLeft)
-            outputLeft[i] += (playback.left + live.left) * gain;
+            outputLeft[i] += (playback.left + live.left) * gain.left;
         if (!muted && outputRight)
-            outputRight[i] += (playback.right + live.right) * gain;
-        gain += gainStep;
+            outputRight[i] += (playback.right + live.right) * gain.right;
+        gain.left += gainStep.left;
+        gain.right += gainStep.right;
     }
-    currentGain = outputGain;
+    channelGain = target;
 }
 }
