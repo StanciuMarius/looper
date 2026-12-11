@@ -1,6 +1,6 @@
 # Looper prototype
 
-A Windows prototype for recording and monitoring up to eight stereo tracks on a shared ASIO master. It starts with two tracks and four bars of 4/4 at 90 BPM. Takes live in memory.
+A Windows prototype for recording and monitoring up to eight stereo tracks on a shared ASIO master. It starts with two tracks and four bars of 4/4 at 90 BPM. Projects can save recorded track audio.
 
 ## Build the app
 
@@ -16,9 +16,9 @@ If MSVC reports `D8040` or `C1002` on the first build, set `$env:_CL_ = '/MP1 /Z
 
 ## Projects
 
-Open **Setup → Project** and use **Save** or **Save as** to write a JSON file with the audio driver, channel routing, rate and buffer size, MIDI device and learned switches, grid, metronome, and each track's controls and effect settings. The project keeps each track's FX chain in order, including each plugin's identity and state. Reopening a project loads matching installed plugins and reports unavailable devices or effects.
+Use the floppy-disk **Save** button in the live toolbar, or **Save as** under **Setup → Project**, to write a single `.looper` archive. End any active take before saving from the live view. It contains a JSON manifest for the grid, track controls, device settings, MIDI bindings, metronome, and VST3 chains and plugin state. Recorded tracks are stored as lossless stereo float audio at the session sample rate. Loops are saved before track volume and mute, with the recorded effects already applied.
 
-Projects store configuration only. Saving leaves the current loops in memory. **New** or **Open** replaces the session with empty loops and asks before discarding existing takes. To reuse a hardware setup, save a project after choosing your ASIO driver and learning the MIDI switches, then open it at the next launch.
+Reopening loads the saved loops at bar one with playback stopped. Each track's saved audio is restored as one undoable take and follows the same undo history limit as new takes. Change the ASIO sample rate to match the saved rate if the app reports a mismatch. Looper reopens the last project you opened or saved after scanning for VST3 plugins at startup.
 
 ## Track icons
 
@@ -30,17 +30,17 @@ The bundled guitar, keyboards, drums, saxophone, bass guitar, cello, and synth i
 
 1. Connect the interface before launching. Use **Setup → Audio device** to select a driver or change the channels. Enable one or two inputs and two outputs. A single input feeds both stereo channels.
 2. Use headphones at a low level. If your SSL has direct monitoring enabled, turn it down to hear the app's monitoring path clearly. Try a 128-sample buffer at 48 kHz if the driver offers it.
-3. In **Setup → Grid**, choose tempo, time signature, one to eight bars, and one to eight tracks. These settings lock after the first take begins. If you change the ASIO sample rate after recording, restore the original sample rate to play the stored loops.
-4. Use the small **Setup** button next to a track to open **Track Setup**. Choose **ASIO 1+2**, **ASIO 1**, **ASIO 2**, or **None** as its audio input. These are the first and second enabled inputs. Close Track Setup and highlight a track to hear its live input, including its FX chain.
+3. Set the tempo, time signature, and loop length in the top left of the live view. Time signature and loop length lock after the first take begins. Stop playback to change BPM. Looper stretches the tracks and their undo history to the new tempo while preserving pitch. You can still increase the track count in **Setup → Grid** while keeping the existing loops. Use **Reset loops** in the live view to clear all takes and undo history, unlock the grid, and restore the first-take count-in. If you change the ASIO sample rate after recording, restore the original sample rate to play the stored loops.
+4. Use the cog next to a track to open **Track Setup**. Choose **ASIO 1+2**, **ASIO 1**, **ASIO 2**, or **None** as its audio input. These are the first and second enabled inputs. Close Track Setup and highlight a track to hear its live input, including its FX chain.
 5. Tap the single **Record** button in the top bar to record the highlighted track. Reselect the track and tap **End take** to keep its loop playing. Later takes enter at the moving playhead. Other tracks can keep recording while monitoring follows the highlight.
-6. Name each track in **Track Setup**. In the live view, use its vertical fader to set playback and monitoring volume from **0%** to **200%**. The default **100%** is at the midpoint. Fader changes and **Mute** leave the recorded audio intact. The project saves track names and fader levels.
+6. Name each track in **Track Setup**. In the live view, drag across its speaker button to set playback and monitoring volume from **0%** to **200%**. The default **100%** is at the midpoint. Tap the speaker button to mute or unmute. The project saves track names and volume levels.
 7. Tap **Stop** to end active takes and rewind all loops. Tap **Play** to restart playback at bar one, or **Record** to start a new take there. The highlighted track still passes live input while playback is stopped.
 
 ## Metronome and count-in
 
 The first **Record** starts a one-bar count-in by default. You can hear the highlighted track during the count, and armed tracks start writing on the next downbeat. Use **Stop** or cancel the armed tracks to cancel the count-in. Once the first take starts, later recordings enter at the current playhead without another count-in.
 
-In **Setup → Grid**, set the first-take count-in to **Off** or **1–4 bars**, and choose the **Tone**, **Wood**, or **Bright** click and its level. The live metronome icon toggles playback clicks independently of the count-in. The click accents each bar's downbeat and goes to the stereo master without being written into any track.
+In **Setup → Grid**, set the first-take count-in to **Off** or **1–4 bars**, and choose **Tone**, **Wood**, **Bright**, **Rimshot**, **Cowbell**, or **Digital** and set the click level up to **200%**. Tap the live metronome button to toggle playback clicks independently of the count-in, or drag horizontally across it to adjust the click level. Right-click the button to choose the click sound. The click accents each bar's downbeat and goes to the stereo master without being written into any track.
 
 ## Undo and staging lanes
 
@@ -56,11 +56,17 @@ MIDI learn accepts Note On, Program Change, and nonzero Control Change values. C
 
 ## Build a VST3 FX chain
 
-At startup, Looper scans the standard Windows VST3 locations, including `C:\Program Files\Common Files\VST3`. In **Track Setup**, choose a plugin and select **Add** to append it. Select a numbered entry in **FX chain** to move it **Up** or **Down**, remove it, or open its editor. Restart Looper to pick up newly installed plugins.
+At startup, Looper scans the standard Windows VST3 locations, including `C:\Program Files\Common Files\VST3`, and also checks `C:\Program Files\VstPlugins`. In **Track Setup**, choose a plugin and select **Add** to append it. Select a numbered entry in **FX chain** to move it **Up** or **Down**, remove it, or open its editor. Restart Looper to pick up newly installed plugins.
 
 Select the track's audio and MIDI inputs in the same window. For example, route guitar audio and an expression pedal into the chain, or set audio input to **None** and use a MIDI keyboard with a VST3 instrument. When a device is shared with Looper's transport controls, the learned Looper switches are reserved for navigation and recording.
 
 The chain runs from top to bottom. Audio passes through plugins with no audio output, and MIDI passes through plugins with no MIDI output, including audio effects that use MIDI CC. Plugins with MIDI input and output forward their resulting MIDI. An instrument with no audio input adds its sound to any incoming audio. Looper captures the final stereo output, so recorded takes already include the chain. Plugin latency is uncompensated.
+
+## Transpose a track
+
+In **Track Setup**, select a shift from **−12** to **+12** semitones and tap **Transpose**. This stops playback and renders only the selected track at the same loop length and tempo. Set the shift to **0** and tap **Transpose** to restore the original take history. This option is available until you record or undo on that track, reset the loops, or reopen a project. Saving stores the rendered audio.
+
+Pitch shifting uses [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch).
 
 ## Run the engine tests without an audio device
 

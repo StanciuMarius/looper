@@ -3,11 +3,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace looper
 {
 constexpr int maxTracks = 8;
+constexpr std::size_t loopStorageLimit = 512u * 1024u * 1024u;
 constexpr int maxUndoDepth = 4;
 constexpr int defaultUndoDepth = 3;
 constexpr std::size_t waveformBins = 192;
@@ -55,6 +57,13 @@ public:
     void prepare(std::size_t loopFrames, float initialGain = 1.0f,
                  int undoDepth = defaultUndoDepth, int beats = 4);
     static std::size_t storageBytes(std::size_t loopFrames, int undoDepth) noexcept;
+
+    // Snapshot and restore while the audio callback is detached.
+    std::vector<StereoFrame> snapshotAudio() const;
+    // Restore into a freshly prepared engine as one undoable take.
+    void restoreAudio(const std::vector<StereoFrame>&);
+    using LoopRenderer = std::function<std::vector<StereoFrame>(const std::vector<StereoFrame>&)>;
+    LoopEngine retimed(std::size_t newLength, float gain, const LoopRenderer& render) const;
 
     // Called by the audio thread at a block boundary.
     void finishTake() noexcept;

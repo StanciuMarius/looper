@@ -174,6 +174,64 @@ void trackVolumeDoesNotChangeRecordedAudio()
     expect(left == input && right == input, "Changing track gain should leave the stored take intact");
 }
 
+void retimingPreservesFoldedAudioAndUndoHistory()
+{
+    looper::LoopEngine track;
+    track.prepare(4, 1.0f, 1);
+    const float base[] { 1, 2, 3, 4 };
+    const float staged[] { 4, 8 };
+    track.mix(base, nullptr, nullptr, nullptr, 4, 0, true, true, false, false);
+    track.mix(staged, nullptr, nullptr, nullptr, 2, 1, true, true, false, false);
+    track.finishTake();
+
+    auto retimed = track.retimed(8, 1.0f, [](const auto& layer)
+    {
+        std::vector<looper::StereoFrame> doubled;
+        for (const auto& sample : layer)
+        {
+            doubled.push_back(sample);
+            doubled.push_back(sample);
+        }
+        return doubled;
+    });
+    const auto history = retimed.history();
+    expect(history.baseBeats == 0x0f && history.completed[0].begin == 2 && history.completed[0].end == 6,
+           "Tempo changes should keep folded beats and scale staged ranges");
+    const auto mixed = retimed.snapshotAudio();
+    expect(mixed.size() == 8 && mixed[2].left == 6 && mixed[5].right == 11,
+           "The retimed loop should include folded audio and retained passes");
+    retimed.undo(false);
+    const auto remaining = retimed.snapshotAudio();
+    expect(remaining[2].left == 2 && remaining[5].right == 3,
+           "Undo should remove the retimed pass while keeping the folded audio");
+}
+
+void undoRemovesRestoredAudio()
+{
+    looper::LoopEngine track;
+    const std::vector<looper::StereoFrame> saved { { 0.25f, -0.5f }, { 0.125f, -0.25f } };
+    track.prepare(saved.size());
+    track.restoreAudio(saved);
+    expect(track.history().completed[0].end == saved.size(),
+           "Restored audio should appear as one completed take");
+
+    const float overdub[] { 0.25f, 0.25f };
+    track.mix(overdub, overdub, nullptr, nullptr, saved.size(), 0, true, true, false, false);
+    track.undo(false);
+    const auto remaining = track.snapshotAudio();
+    expect(remaining.size() == saved.size() && remaining[0].left == saved[0].left
+           && remaining[0].right == saved[0].right,
+           "Undo should remove a new overdub before the restored audio");
+
+    track.undo(false);
+    expect(track.history().completed[0].end == 0 && track.snapshotAudio().empty(),
+           "Undo should clear the restored take");
+    std::array<float, 2> left {}, right {};
+    track.mix(nullptr, nullptr, left.data(), right.data(), left.size(), 0, true, false, false, false);
+    expect(left == std::array<float, 2> {} && right == left,
+           "The removed audio should no longer play");
+}
+
 void undoCancelsOnlyTheCurrentPass()
 {
     Harness harness;
@@ -350,6 +408,8 @@ int main()
     tracksShareTheTransportAndMaster();
     stoppingRewindsAndKeepsTheTake();
     trackVolumeDoesNotChangeRecordedAudio();
+    retimingPreservesFoldedAudioAndUndoHistory();
+    undoRemovesRestoredAudio();
     undoCancelsOnlyTheCurrentPass();
     foldingPreservesAudioAndLimitsUndoDepth();
     waveformPeaksFollowTheStagingAudio();

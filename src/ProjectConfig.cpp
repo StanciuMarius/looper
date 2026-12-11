@@ -7,6 +7,13 @@ namespace looper
 namespace
 {
 constexpr int schemaVersion = 1;
+constexpr int maxManifestBytes = 64 * 1024 * 1024;
+static_assert(sizeof(StereoFrame) == 2 * sizeof(float), "The loop archive uses packed stereo float samples");
+
+juce::String loopEntryName(std::size_t index)
+{
+    return "audio/track-" + juce::String(static_cast<int>(index + 1)) + ".f32le";
+}
 constexpr std::array<const char*, pedalActionCount> midiActions { "previousTrack", "nextTrack", "record", "undo" };
 
 juce::var object(std::initializer_list<std::pair<const char*, juce::var>> fields)
@@ -158,10 +165,36 @@ juce::Result ProjectConfig::save(const juce::File& file) const
         { "metronome", object({ { "preCountBars", preCountBars }, { "sound", static_cast<int>(clickSound) },
                                 { "level", static_cast<double>(clickLevel) }, { "playback", playbackClick } }) }
     });
+    if (loopSampleRate > 0.0)
+        document.getDynamicObject()->setProperty("loopSampleRate", loopSampleRate);
+    const auto json = juce::JSON::toString(document) + "\n";
+    if (json.getNumBytesAsUTF8() > maxManifestBytes)
+        return juce::Result::fail("The project settings exceed the file size limit.");
     juce::TemporaryFile temporary(file);
-    if (!temporary.getFile().replaceWithText(juce::JSON::toString(document) + "\n")
-        || !temporary.overwriteTargetFileWithTemporary())
-        return juce::Result::fail("Could not write " + file.getFileName() + ".");
+    {
+        juce::FileOutputStream stream(temporary.getFile());
+        juce::ZipFile::Builder archive;
+        const auto now = juce::Time::getCurrentTime();
+        archive.addEntry(new juce::MemoryInputStream(json.toRawUTF8(), json.getNumBytesAsUTF8(), false),
+                         3, "project.json", now);
+        for (std::size_t index = 0; index < tracks.size(); ++index)
+        {
+            const auto& samples = tracks[index].loopAudio;
+            if (std::any_of(samples.begin(), samples.end(), [](const StereoFrame& frame)
+                { return !std::isfinite(frame.left) || !std::isfinite(frame.right); }))
+                return juce::Result::fail("A track contains invalid audio samples.");
+            if (!samples.empty())
+                archive.addEntry(new juce::MemoryInputStream(samples.data(), samples.size() * sizeof(StereoFrame), false),
+                                 0, loopEntryName(index), now);
+        }
+        if (!stream.openedOk() || !archive.writeToStream(stream, nullptr))
+            return juce::Result::fail("Could not write " + file.getFileName() + ".");
+        stream.flush();
+        if (stream.getStatus().failed())
+            return stream.getStatus();
+    }
+    if (!temporary.overwriteTargetFileWithTemporary())
+        return juce::Result::fail("Could not replace " + file.getFileName() + ".");
     return juce::Result::ok();
 }
 
@@ -169,8 +202,23 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
 {
     if (!file.existsAsFile())
         return juce::Result::fail("The project file could not be opened.");
+    if (!file.hasFileExtension("looper"))
+        return juce::Result::fail("Select a .looper project.");
+    juce::ZipFile archive(file);
+    const auto* manifest = archive.getEntry("project.json");
+    if (manifest == nullptr || manifest->uncompressedSize <= 0 || manifest->uncompressedSize > maxManifestBytes)
+        return juce::Result::fail("The Looper archive has an invalid project manifest.");
+    const auto manifestSize = static_cast<std::size_t>(manifest->uncompressedSize);
+    juce::MemoryBlock manifestBytes;
+    {
+        std::unique_ptr<juce::InputStream> input(archive.createStreamForEntry(*manifest));
+        if (input == nullptr || input->readIntoMemoryBlock(manifestBytes, static_cast<int>(manifestSize) + 1) != manifestSize)
+            return juce::Result::fail("The Looper project manifest is incomplete.");
+    }
+    const auto json = juce::String::fromUTF8(static_cast<const char*>(manifestBytes.getData()), static_cast<int>(manifestSize));
+
     juce::var document;
-    const auto parsed = juce::JSON::parse(file.loadFileAsString(), document);
+    const auto parsed = juce::JSON::parse(json, document);
     if (parsed.failed())
         return parsed;
     int version = 0;
@@ -184,7 +232,7 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
         || !integer(grid["beatsPerBar"], 3, 7, beats) || !integer(grid["beatUnit"], 4, 8, unit))
         return juce::Result::fail("The project has invalid grid settings.");
     const auto depth = grid["undoDepth"];
-    if (!depth.isVoid() && !integer(depth, 1, maxUndoDepth, next.grid.undoDepth))
+    if (!integer(depth, 1, maxUndoDepth, next.grid.undoDepth))
         return juce::Result::fail("The project has an invalid undo history depth.");
     const auto meter = std::find_if(meters.begin(), meters.end(), [beats, unit](const Meter& entry)
     {
@@ -212,8 +260,8 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
             return juce::Result::fail("The project has invalid track settings.");
         const auto name = entry["name"];
         const auto volume = entry["volume"];
-        if ((!name.isVoid() && (!text(name, track.name) || track.name.length() > 60))
-            || (!volume.isVoid() && !integer(volume, 0, 200, track.volume)))
+        if (!text(name, track.name) || track.name.length() > 60
+            || !integer(volume, 0, 200, track.volume))
             return juce::Result::fail("The project has an invalid track name or volume.");
         const auto icon = entry["iconPngBase64"];
         if (!icon.isVoid())
@@ -228,9 +276,8 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
                 return juce::Result::fail("The project has an invalid track icon.");
         }
         const auto midiInput = entry["midiInput"];
-        if (!midiInput.isVoid()
-            && (!text(midiInput["device"], track.midiInput.device)
-                || !integer(midiInput["channel"], 0, 16, track.midiInput.channel)))
+        if (!text(midiInput["device"], track.midiInput.device)
+            || !integer(midiInput["channel"], 0, 16, track.midiInput.channel))
             return juce::Result::fail("The project has invalid track MIDI input settings.");
         for (const auto& effect : *effects)
             if (!readEffect(effect, track.effects.emplace_back()))
@@ -258,8 +305,6 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
     {
         int binding = 0;
         const auto value = bindings[midiActions[index]];
-        if (value.isVoid() && index == static_cast<std::size_t>(PedalAction::undo))
-            continue;
         if (!integer(value, 0, 0xffffff, binding))
             return juce::Result::fail("The project has an invalid MIDI mapping.");
         next.midi.mapping.assign(static_cast<PedalAction>(index), static_cast<std::uint32_t>(binding));
@@ -268,11 +313,59 @@ juce::Result ProjectConfig::read(const juce::File& file, ProjectConfig& result)
     const auto click = document["metronome"];
     int sound = 0;
     double level = 0;
-    if (!integer(click["preCountBars"], 0, 4, next.preCountBars) || !integer(click["sound"], 0, 2, sound)
-        || !number(click["level"], 0, 1, level) || !boolean(click["playback"], next.playbackClick))
+    if (!integer(click["preCountBars"], 0, 4, next.preCountBars)
+        || !integer(click["sound"], 0, static_cast<int>(clickSoundNames.size()) - 1, sound)
+        || !number(click["level"], 0, maxClickLevel, level) || !boolean(click["playback"], next.playbackClick))
         return juce::Result::fail("The project has invalid metronome settings.");
     next.clickSound = static_cast<ClickSound>(sound);
     next.clickLevel = static_cast<float>(level);
+    const auto loopRate = document["loopSampleRate"];
+    if (!loopRate.isVoid())
+    {
+        if (!number(loopRate, 1, 768000, next.loopSampleRate))
+            return juce::Result::fail("The project has an invalid loop sample rate.");
+        const auto frames = static_cast<std::size_t>(std::llround(next.loopSampleRate * next.grid.seconds()));
+        if (frames == 0 || LoopEngine::storageBytes(frames, next.grid.undoDepth) > loopStorageLimit / next.tracks.size())
+            return juce::Result::fail("The saved loops exceed the loop memory limit.");
+        const auto byteCount = static_cast<int>(frames * sizeof(StereoFrame));
+        int audioTracks = 0;
+        for (std::size_t index = 0; index < next.tracks.size(); ++index)
+        {
+            const auto* entry = archive.getEntry(loopEntryName(index));
+            if (entry == nullptr)
+                continue;
+            if (entry->uncompressedSize != byteCount)
+                return juce::Result::fail("A saved loop does not match the project grid.");
+            std::unique_ptr<juce::InputStream> input(archive.createStreamForEntry(*entry));
+            if (input == nullptr)
+                return juce::Result::fail("A saved loop could not be opened.");
+            auto& samples = next.tracks[index].loopAudio;
+            try { samples.resize(frames); }
+            catch (const std::bad_alloc&)
+            {
+                return juce::Result::fail("Could not allocate memory to read the saved loops.");
+            }
+            auto* destination = reinterpret_cast<char*>(samples.data());
+            for (int offset = 0; offset < byteCount;)
+            {
+                const auto bytesRead = input->read(destination + offset, byteCount - offset);
+                if (bytesRead <= 0)
+                    return juce::Result::fail("A saved loop is incomplete.");
+                offset += bytesRead;
+            }
+            if (std::any_of(samples.begin(), samples.end(), [](const StereoFrame& frame)
+                { return !std::isfinite(frame.left) || !std::isfinite(frame.right); }))
+                return juce::Result::fail("A saved loop contains invalid audio samples.");
+            ++audioTracks;
+        }
+        if (audioTracks == 0 || archive.getNumEntries() != audioTracks + 1)
+            return juce::Result::fail("The project archive has an invalid loop list.");
+    }
+    else if (archive.getNumEntries() != 1)
+    {
+        return juce::Result::fail("The project archive is missing its loop sample rate.");
+    }
+
     result = std::move(next);
     return juce::Result::ok();
 }

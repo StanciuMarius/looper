@@ -3,7 +3,13 @@
 juce::Array<juce::PluginDescription> EffectSlot::scan()
 {
     juce::VST3PluginFormat format;
-    const auto paths = format.getDefaultLocationsToSearch();
+    auto paths = format.getDefaultLocationsToSearch();
+   #if JUCE_WINDOWS
+    const auto vstPlugins = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory)
+                                .getChildFile("VstPlugins");
+    if (vstPlugins.isDirectory())
+        paths.addIfNotAlreadyThere(vstPlugins);
+   #endif
     juce::Array<juce::PluginDescription> effects;
     for (const auto& path : format.searchPathsForPlugins(paths, true, false))
     {
@@ -25,22 +31,22 @@ std::unique_ptr<juce::AudioPluginInstance> EffectSlot::load(
         return {};
 
     auto layout = instance->getBusesLayout();
-    const auto inputs = instance->getMainBusNumInputChannels();
-    const auto outputs = instance->getMainBusNumOutputChannels();
+    const auto hasInput = !layout.inputBuses.isEmpty();
+    const auto hasOutput = !layout.outputBuses.isEmpty();
     for (auto& bus : layout.inputBuses)
         bus = juce::AudioChannelSet::disabled();
     for (auto& bus : layout.outputBuses)
         bus = juce::AudioChannelSet::disabled();
-    if (inputs > 0)
+    if (hasInput)
         layout.inputBuses.set(0, juce::AudioChannelSet::stereo());
-    if (outputs > 0)
+    if (hasOutput)
         layout.outputBuses.set(0, juce::AudioChannelSet::stereo());
     if (!instance->setBusesLayout(layout))
     {
         error = "The plugin could not be configured with stereo audio buses.";
         return {};
     }
-    if (outputs == 0 && !instance->acceptsMidi() && !instance->producesMidi())
+    if (!hasOutput && !instance->acceptsMidi() && !instance->producesMidi())
     {
         error = "The plugin has no supported audio or MIDI processing.";
         return {};

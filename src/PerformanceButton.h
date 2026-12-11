@@ -5,11 +5,11 @@
 class PerformanceButton final : public juce::TextButton
 {
 public:
-    enum class Icon { record, play, stop, speaker, metronome };
+    enum class Icon { record, play, stop, speaker, metronome, save, settings };
 
     PerformanceButton(Icon glyph, const juce::String& label) : TextButton(label), icon(glyph)
     {
-        setTooltip(label);
+        updateTooltip(label);
     }
 
     void setIcon(Icon glyph)
@@ -26,8 +26,56 @@ public:
         if (getButtonText() != label)
         {
             setButtonText(label);
-            setTooltip(label);
+            updateTooltip(label);
         }
+    }
+
+    void setLevel(float value)
+    {
+        if (level != value)
+        {
+            level = value;
+            repaint();
+        }
+    }
+
+    std::function<void(float)> onLevelDrag;
+    std::function<void()> onContextMenu;
+
+    void mouseDown(const juce::MouseEvent& event) override
+    {
+        draggingLevel = false;
+        contextClick = onContextMenu && event.mods.isPopupMenu();
+        if (!contextClick)
+            TextButton::mouseDown(event);
+    }
+
+    void mouseDrag(const juce::MouseEvent& event) override
+    {
+        if (contextClick)
+            return;
+        if (isEnabled() && onLevelDrag && (draggingLevel || std::abs(event.getDistanceFromDragStartX()) >= 5))
+        {
+            draggingLevel = true;
+            onLevelDrag(juce::jlimit(0.0f, 1.0f, event.position.x / static_cast<float>(juce::jmax(1, getWidth()))));
+            return;
+        }
+        TextButton::mouseDrag(event);
+    }
+
+    void mouseUp(const juce::MouseEvent& event) override
+    {
+        if (contextClick)
+        {
+            contextClick = false;
+            if (isEnabled() && getLocalBounds().contains(event.getPosition()) && onContextMenu)
+                onContextMenu();
+            return;
+        }
+        if (draggingLevel)
+            setState(buttonNormal);
+        draggingLevel = false;
+        TextButton::mouseUp(event);
     }
 
     void paintButton(juce::Graphics& graphics, bool highlighted, bool down) override
@@ -35,8 +83,18 @@ public:
         const auto enabled = isEnabled();
         const auto active = getToggleState();
         auto& appearance = getLookAndFeel();
-        appearance.drawButtonBackground(graphics, *this, findColour(active ? buttonOnColourId : buttonColourId),
-                                        highlighted, down);
+        const auto background = findColour(active && icon != Icon::metronome ? buttonOnColourId : buttonColourId);
+        appearance.drawButtonBackground(graphics, *this, background, highlighted, down);
+
+        if (onLevelDrag && level > 0.0f)
+        {
+            const juce::Graphics::ScopedSaveState fill(graphics);
+            graphics.reduceClipRegion(getLocalBounds().withWidth(juce::roundToInt(getWidth() * level)));
+            const auto colour = icon == Icon::speaker
+                ? (active ? background.brighter(0.35f) : juce::Colour(0xff345c63))
+                : background.interpolatedWith(findColour(buttonOnColourId), active ? 1.0f : 0.45f);
+            appearance.drawButtonBackground(graphics, *this, colour, highlighted, down);
+        }
 
         const auto area = getLocalBounds().toFloat();
         const auto size = juce::jmin(34.0f, juce::jmin(area.getWidth(), area.getHeight()) * 0.57f);
@@ -95,6 +153,43 @@ public:
                 }
                 graphics.strokePath(shape, stroke);
                 break;
+            case Icon::save:
+                shape.startNewSubPath(4.0f, 3.5f);
+                shape.lineTo(16.7f, 3.5f);
+                shape.lineTo(20.0f, 6.8f);
+                shape.lineTo(20.0f, 20.5f);
+                shape.lineTo(4.0f, 20.5f);
+                shape.closeSubPath();
+                shape.startNewSubPath(8.0f, 3.5f);
+                shape.lineTo(8.0f, 9.0f);
+                shape.lineTo(15.5f, 9.0f);
+                shape.lineTo(15.5f, 3.5f);
+                shape.startNewSubPath(7.5f, 20.5f);
+                shape.lineTo(7.5f, 13.0f);
+                shape.lineTo(16.5f, 13.0f);
+                shape.lineTo(16.5f, 20.5f);
+                graphics.strokePath(shape, stroke);
+                break;
+            case Icon::settings:
+            {
+                const juce::Point<float> centre { 12.0f, 12.0f };
+                constexpr int teeth = 8;
+                constexpr auto toothAngle = juce::MathConstants<float>::twoPi / teeth;
+                shape.startNewSubPath(centre.getPointOnCircumference(7.6f, -0.5f * toothAngle));
+                for (int tooth = 0; tooth < teeth; ++tooth)
+                {
+                    const auto angle = static_cast<float>(tooth) * toothAngle;
+                    shape.lineTo(centre.getPointOnCircumference(7.6f, angle - 0.30f * toothAngle));
+                    shape.lineTo(centre.getPointOnCircumference(10.3f, angle - 0.22f * toothAngle));
+                    shape.lineTo(centre.getPointOnCircumference(10.3f, angle + 0.22f * toothAngle));
+                    shape.lineTo(centre.getPointOnCircumference(7.6f, angle + 0.30f * toothAngle));
+                }
+                shape.closeSubPath();
+                shape.addEllipse(8.3f, 8.3f, 7.4f, 7.4f);
+                shape.setUsingNonZeroWinding(false);
+                graphics.fillPath(shape);
+                break;
+            }
             case Icon::metronome:
                 if (!active)
                     graphics.setColour(foreground.withMultipliedAlpha(0.60f));
@@ -112,5 +207,17 @@ public:
     }
 
 private:
+    void updateTooltip(const juce::String& label)
+    {
+        if (icon == Icon::metronome)
+            setTooltip(label + " (drag for volume, right-click for sound)");
+        else if (icon == Icon::speaker)
+            setTooltip(label + " (drag to adjust volume)");
+        else
+            setTooltip(label);
+    }
+
     Icon icon;
+    float level = 0.0f;
+    bool draggingLevel = false, contextClick = false;
 };

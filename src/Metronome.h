@@ -6,7 +6,9 @@
 
 namespace looper
 {
-enum class ClickSound { tone, wood, bright };
+enum class ClickSound { tone, wood, bright, rimshot, cowbell, digital };
+constexpr std::array clickSoundNames { "Tone", "Wood", "Bright", "Rimshot", "Cowbell", "Digital" };
+constexpr float maxClickLevel = 2.0f;
 
 class Metronome
 {
@@ -28,7 +30,7 @@ private:
     void render(float* left, float* right, std::size_t frames, std::size_t position,
                 std::size_t cycleFrames, int beats, ClickSound sound, float level) const noexcept;
 
-    std::array<std::array<std::vector<float>, 2>, 3> clicks;
+    std::array<std::array<std::vector<float>, 2>, clickSoundNames.size()> clicks;
     std::size_t loopFrames = 0;
     std::size_t countFrames = 0;
     std::size_t countPosition = 0;

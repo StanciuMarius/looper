@@ -41,6 +41,7 @@ struct ProjectTrack
     juce::String name;
     int volume = 100;
     TrackIcon icon;
+    std::vector<StereoFrame> loopAudio {};
 };
 
 struct ProjectAudio
@@ -56,6 +57,7 @@ struct ProjectConfig
     int selectedTrack = 0;
     std::vector<ProjectTrack> tracks = std::vector<ProjectTrack>(2);
     ProjectAudio audio;
+    double loopSampleRate = 0.0;
     MidiSetup::Config midi;
     int preCountBars = 1;
     ClickSound clickSound = ClickSound::tone;

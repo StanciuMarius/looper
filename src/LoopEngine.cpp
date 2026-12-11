@@ -1,5 +1,7 @@
 #include "LoopEngine.h"
 
+#include <stdexcept>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -303,6 +305,96 @@ StereoFrame LoopEngine::playbackFrame(std::size_t position) const noexcept
         }
         index = page.nextInTile;
     }
+    return result;
+}
+
+std::vector<StereoFrame> LoopEngine::snapshotAudio() const
+{
+    if (baseBeats == 0 && stagedCount == 0 && activePass == none)
+        return {};
+
+    std::vector<StereoFrame> audio(base.size());
+    for (std::size_t frame = 0; frame < audio.size(); ++frame)
+        audio[frame] = playbackFrame(frame);
+    return audio;
+}
+
+void LoopEngine::restoreAudio(const std::vector<StereoFrame>& audio)
+{
+    assert(audio.size() == base.size());
+    for (std::size_t frame = 0; frame < audio.size(); ++frame)
+        recordFrame(frame, audio[frame]);
+    finishTake();
+}
+
+LoopEngine LoopEngine::retimed(std::size_t newLength, float gain, const LoopRenderer& render) const
+{
+    LoopEngine result;
+    result.prepare(newLength, gain, depth, beatCount);
+    const auto oldLength = base.size();
+    if (oldLength == 0 || (baseBeats == 0 && stagedCount == 0 && activePass == none))
+        return result;
+
+    std::vector<StereoFrame> layer(oldLength);
+    const auto renderLayer = [&]
+    {
+        auto audio = render(layer);
+        if (audio.size() != newLength)
+            throw std::runtime_error("Time stretch did not match the grid length");
+        return audio;
+    };
+
+    if (baseBeats != 0)
+    {
+        std::copy(base.begin(), base.end(), layer.begin());
+        for (auto index = deferredHead; index != none; index = passes[static_cast<std::size_t>(index)].nextDeferred)
+        {
+            const auto& pass = passes[static_cast<std::size_t>(index)];
+            if (pass.state != PassState::fold)
+                continue;
+            for (auto pageIndex = pass.firstPage; pageIndex != none;)
+            {
+                const auto& page = pages[static_cast<std::size_t>(pageIndex)];
+                const auto start = static_cast<std::size_t>(page.tile) * tileFrames;
+                for (auto offset = page.first; offset < page.end; ++offset)
+                {
+                    const auto& sample = page.frames[static_cast<std::size_t>(offset)];
+                    auto& target = layer[start + static_cast<std::size_t>(offset)];
+                    target.left += sample.left;
+                    target.right += sample.right;
+                }
+                pageIndex = page.nextInPass;
+            }
+        }
+        result.base = renderLayer();
+        result.baseBeats = baseBeats;
+        for (std::size_t tile = 0; tile < result.tileHeads.size(); ++tile)
+            result.updateBasePeak(tile);
+    }
+
+    const auto renderPass = [&](int passIndex)
+    {
+        std::fill(layer.begin(), layer.end(), StereoFrame{});
+        const auto& pass = passes[static_cast<std::size_t>(passIndex)];
+        for (auto pageIndex = pass.firstPage; pageIndex != none;)
+        {
+            const auto& page = pages[static_cast<std::size_t>(pageIndex)];
+            const auto start = static_cast<std::size_t>(page.tile) * tileFrames;
+            std::copy(page.frames.begin() + page.first, page.frames.begin() + page.end,
+                      layer.begin() + start + page.first);
+            pageIndex = page.nextInPass;
+        }
+        const auto audio = renderLayer();
+        const auto start = static_cast<std::uint64_t>(pass.range.begin) * newLength / oldLength;
+        const auto end = (static_cast<std::uint64_t>(pass.range.end) * newLength + oldLength - 1) / oldLength;
+        for (auto position = static_cast<std::size_t>(start); position < end; ++position)
+            result.recordFrame(position, audio[position]);
+        result.finishTake();
+    };
+    for (int index = 0; index < stagedCount; ++index)
+        renderPass(staged[static_cast<std::size_t>(index)]);
+    if (activePass != none)
+        renderPass(activePass);
     return result;
 }
 
